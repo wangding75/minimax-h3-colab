@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""ComfyUI custom node that exposes OpenAI-compatible image endpoints on ComfyUI's own port (8188).
-
-Endpoints mounted on PromptServer.instance.routes:
-  GET  /v1/models
-  GET  /v1/h3-image/health
-  POST /v1/images/generations
-  POST /v1/images/edits
+"""ComfyUI custom node that adds:
+  1. Full-site authentication middleware (when H3_API_KEY / H3_IMAGE_API_KEY is set),
+     protecting ComfyUI UI/API (/prompt, /upload, /history, /view, /ws, ...) as well as /v1/*.
+  2. OpenAI-compatible image endpoints on ComfyUI's own port (8188):
+     GET  /v1/models
+     GET  /v1/h3-image/health
+     POST /v1/images/generations
+     POST /v1/images/edits
 
 Backed by P-H3-Image (PrunaAI LoRA + text encoder + VAE on top of the MiniMax H3 PRISM UNet).
 Supports both JSON (including DramaClaw DC-Media `image: [URL]`, `images: [{image_url}]`,
@@ -391,6 +392,22 @@ def inspect_and_save_ref_image(data: bytes, input_dir: Path) -> tuple[str, tuple
     return filename, (width, height)
 
 
+def get_expected_api_key() -> str:
+    return (
+        os.environ.get("H3_API_KEY", "").strip()
+        or os.environ.get("H3_IMAGE_API_KEY", "").strip()
+    )
+
+
+def allow_public_view_output() -> bool:
+    return os.environ.get("H3_ALLOW_PUBLIC_VIEW_OUTPUT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def check_bearer_auth(auth_header: str | None, expected_key: str) -> bool:
     if not expected_key:
         return True
@@ -399,6 +416,88 @@ def check_bearer_auth(auth_header: str | None, expected_key: str) -> bool:
         return False
     token = header[7:].strip()
     return hmac.compare_digest(token, expected_key)
+
+
+def check_request_auth(headers: Any, expected_key: str) -> bool:
+    """Validate Authorization: Bearer <key> or X-API-Key: <key>."""
+    if not expected_key:
+        return True
+    if check_bearer_auth(headers.get("Authorization"), expected_key):
+        return True
+    x_api_key = str(headers.get("X-API-Key") or "").strip()
+    if x_api_key and hmac.compare_digest(x_api_key, expected_key):
+        return True
+    return False
+
+
+def is_local_or_colab_proxy_request(remote: str | None, headers: Any) -> bool:
+    """Return True only for pure loopback calls or Google-authenticated Colab proxy traffic.
+
+    Cloudflare tunnels and external reverse proxies connect from 127.0.0.1 but always attach
+    forwarding headers (CF-Ray, CF-Connecting-IP, X-Forwarded-For, etc.), so they return False.
+    """
+    if os.environ.get("H3_AUTH_REQUIRE_ALL", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    if headers.get("CF-Ray") or headers.get("CF-Connecting-IP") or headers.get("True-Client-IP"):
+        return False
+    if remote not in ("127.0.0.1", "::1", None):
+        return False
+    has_fwd = bool(
+        headers.get("X-Forwarded-For")
+        or headers.get("X-Forwarded-Host")
+        or headers.get("X-Real-IP")
+    )
+    if not has_fwd:
+        return True
+    host_only = str(headers.get("Host") or "").split(":", 1)[0].strip().lower()
+    if host_only.endswith(".colab.googleusercontent.com") or host_only.endswith(
+        ".googleusercontent.com"
+    ):
+        return True
+    return False
+
+
+def is_allowed_public_view(method: str, path: str, query: Any) -> bool:
+    if not allow_public_view_output():
+        return False
+    if method.upper() != "GET" or path != "/view":
+        return False
+    view_type = str(query.get("type") or "output").strip().lower()
+    filename = str(query.get("filename") or "").strip()
+    if view_type != "output" or not filename:
+        return False
+    if ".." in filename or "/" in filename or "\\" in filename:
+        return False
+    return True
+
+
+def create_auth_middleware() -> Any:
+    """Create an aiohttp middleware that protects all ComfyUI & /v1/* routes."""
+    from aiohttp import web
+
+    @web.middleware
+    async def _h3_auth_middleware(req: Any, handler: Any) -> Any:
+        expected_key = get_expected_api_key()
+        if not expected_key:
+            return await handler(req)
+        if req.method.upper() == "OPTIONS":
+            return await handler(req)
+        if is_local_or_colab_proxy_request(req.remote, req.headers):
+            return await handler(req)
+        if check_request_auth(req.headers, expected_key):
+            return await handler(req)
+        if is_allowed_public_view(req.method, req.path, req.query):
+            return await handler(req)
+        return web.json_response(
+            openai_error_payload(
+                "Unauthorized: missing or invalid API key (use Authorization: Bearer <key> or X-API-Key: <key>)",
+                error_type="authentication_error",
+                code="invalid_api_key",
+            ),
+            status=401,
+        )
+
+    return _h3_auth_middleware
 
 
 def openai_error_payload(
@@ -486,11 +585,14 @@ async def _run_comfy_prompt(
     local_comfy_url: str,
     graph: dict[str, Any],
     timeout_seconds: float,
+    auth_headers: dict[str, str] | None = None,
 ) -> dict[str, str]:
     client_id = f"h3api-{uuid.uuid4().hex[:12]}"
+    hdrs = dict(auth_headers or {})
     async with session.post(
         f"{local_comfy_url}/prompt",
         json={"prompt": graph, "client_id": client_id},
+        headers=hdrs,
         timeout=30,
     ) as resp:
         raw_text = await resp.text()
@@ -504,7 +606,9 @@ async def _run_comfy_prompt(
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         await asyncio.sleep(0.5)
-        async with session.get(f"{local_comfy_url}/history/{prompt_id}", timeout=20) as resp:
+        async with session.get(
+            f"{local_comfy_url}/history/{prompt_id}", headers=hdrs, timeout=20
+        ) as resp:
             if resp.status != 200:
                 continue
             hist = await resp.json()
@@ -534,10 +638,15 @@ def register_routes(
     from aiohttp import web
 
     def _expected_key() -> str:
-        return os.environ.get("H3_IMAGE_API_KEY", "").strip()
+        return get_expected_api_key()
 
     def _auth_failed(req: Any) -> Any | None:
-        if not check_bearer_auth(req.headers.get("Authorization"), _expected_key()):
+        key = _expected_key()
+        if not key:
+            return None
+        if is_local_or_colab_proxy_request(req.remote, req.headers):
+            return None
+        if not check_request_auth(req.headers, key):
             return web.json_response(
                 openai_error_payload(
                     "Invalid API key",
@@ -550,8 +659,13 @@ def register_routes(
 
     @routes.get("/v1/h3-image/health")
     async def _health(req: Any) -> Any:
+        denied = _auth_failed(req)
+        if denied is not None:
+            return denied
         status = check_required_weights(models_dir)
         status["auth_enabled"] = bool(_expected_key())
+        status["site_auth_enabled"] = bool(_expected_key())
+        status["allow_public_view_output"] = allow_public_view_output()
         status["output_dir"] = str(output_dir_fn())
         status["models"] = list(DEFAULT_MODELS)
         return web.json_response(status, status=200)
@@ -722,6 +836,11 @@ def register_routes(
             local_url = local_comfy_url_fn().rstrip("/")
             public_base = build_public_base_url(req.headers, req.scheme, req.host)
             results: list[dict[str, Any]] = []
+            internal_headers = (
+                {"Authorization": f"Bearer {_expected_key()}", "X-API-Key": _expected_key()}
+                if _expected_key()
+                else {}
+            )
 
             async with aiohttp.ClientSession(trust_env=False) as local_session:
                 for idx in range(n):
@@ -733,7 +852,11 @@ def register_routes(
                         ref_filenames=saved_ref_names,
                     )
                     image_info = await _run_comfy_prompt(
-                        local_session, local_url, graph, timeout_seconds
+                        local_session,
+                        local_url,
+                        graph,
+                        timeout_seconds,
+                        auth_headers=internal_headers,
                     )
                     if response_format == "b64_json" or not public_base:
                         out_base = Path(output_dir_fn())
@@ -746,7 +869,9 @@ def register_routes(
                             raw_img = out_path.read_bytes()
                         else:
                             view_local = build_view_url(local_url, image_info)
-                            async with local_session.get(view_local, timeout=30) as vresp:
+                            async with local_session.get(
+                                view_local, headers=internal_headers, timeout=30
+                            ) as vresp:
                                 raw_img = await vresp.read()
                         results.append(
                             {
@@ -823,6 +948,14 @@ def _auto_register() -> None:
                 port = None
         port = port or int(os.environ.get("H3_COMFY_PORT", "8188"))
         return f"http://127.0.0.1:{port}"
+
+    app = getattr(server_inst, "app", None)
+    if app is not None and not getattr(app, "_h3_auth_middleware_installed", False):
+        try:
+            app.middlewares.insert(0, create_auth_middleware())
+            app._h3_auth_middleware_installed = True
+        except Exception as exc:
+            print(f"[h3_openai_image_api] warning: failed to attach site auth middleware: {exc}")
 
     register_routes(
         server_inst.routes,

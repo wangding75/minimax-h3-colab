@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import h3_openai_image_api as api  # noqa: E402
+import local_proxy  # noqa: E402
 
 
 def _make_png_bytes(width: int = 64, height: int = 48, color: tuple[int, int, int] = (20, 120, 220)) -> bytes:
@@ -308,16 +309,22 @@ class AiohttpIntegrationTests(unittest.TestCase):
                             res = await r.json()
                             self.assertTrue(res["data"][0]["b64_json"])
 
-                        # 7. Auth check when H3_IMAGE_API_KEY is set
-                        os.environ["H3_IMAGE_API_KEY"] = "secret-key-123"
-                        async with client.get(f"{base}/v1/models") as r:
+                        # 7. Auth check when H3_API_KEY is set (including Cloudflare header simulation)
+                        os.environ["H3_API_KEY"] = "secret-key-123"
+                        cf_headers = {"CF-Ray": "abc123", "CF-Connecting-IP": "1.2.3.4"}
+                        async with client.get(f"{base}/v1/models", headers=cf_headers) as r:
                             self.assertEqual(r.status, 401)
                         async with client.get(
                             f"{base}/v1/models",
-                            headers={"Authorization": "Bearer secret-key-123"},
+                            headers={**cf_headers, "Authorization": "Bearer secret-key-123"},
                         ) as r:
                             self.assertEqual(r.status, 200)
-                        os.environ.pop("H3_IMAGE_API_KEY", None)
+                        async with client.get(
+                            f"{base}/v1/models",
+                            headers={**cf_headers, "X-API-Key": "secret-key-123"},
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                        os.environ.pop("H3_API_KEY", None)
 
                         # 8. Missing weight returns 503 with clear error message
                         (models_dir / "loras" / api.DEFAULT_LORA).unlink()
@@ -331,11 +338,164 @@ class AiohttpIntegrationTests(unittest.TestCase):
                         os.environ["H3_IMAGE_API_KEY"] = old_key
                     else:
                         os.environ.pop("H3_IMAGE_API_KEY", None)
+                    os.environ.pop("H3_API_KEY", None)
                     if old_b64 is not None:
                         os.environ["H3_IMAGE_FORCE_B64"] = old_b64
                     else:
                         os.environ.pop("H3_IMAGE_FORCE_B64", None)
                     await runner.cleanup()
+
+        asyncio.run(_run())
+
+    def test_full_site_auth_middleware_and_local_proxy_injection(self) -> None:
+        try:
+            import aiohttp
+            from aiohttp import web
+        except ImportError:
+            self.skipTest("aiohttp not installed in this Python environment")
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                models_dir = root / "models"
+                input_dir = root / "input"
+                output_dir = root / "output"
+                input_dir.mkdir()
+                (output_dir / "h3_api").mkdir(parents=True)
+                for sub, name in [
+                    ("diffusion_models", api.DEFAULT_UNET),
+                    ("loras", api.DEFAULT_LORA),
+                    ("text_encoders", api.DEFAULT_CLIP),
+                    ("vae", api.DEFAULT_VAE),
+                ]:
+                    p = models_dir / sub / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b"stub")
+
+                sample_out = _make_png_bytes(32, 32, (80, 200, 120))
+                routes = web.RouteTableDef()
+
+                @routes.get("/")
+                async def _ui(req: web.Request) -> web.Response:
+                    return web.Response(text="ComfyUI UI")
+
+                @routes.get("/system_stats")
+                async def _stats(req: web.Request) -> web.Response:
+                    return web.json_response({"devices": [{"name": "NVIDIA L4"}]})
+
+                @routes.get("/view")
+                async def _view(req: web.Request) -> web.Response:
+                    return web.Response(body=sample_out, content_type="image/png")
+
+                @routes.post("/prompt")
+                async def _prompt(req: web.Request) -> web.Response:
+                    return web.json_response({"prompt_id": "p-1"})
+
+                comfy_app = web.Application(middlewares=[api.create_auth_middleware()])
+                port_holder = {"port": 0}
+                api.register_routes(
+                    routes,
+                    models_dir=models_dir,
+                    input_dir=input_dir,
+                    output_dir_fn=lambda: output_dir,
+                    local_comfy_url_fn=lambda: f"http://127.0.0.1:{port_holder['port']}",
+                )
+                comfy_app.add_routes(routes)
+
+                comfy_runner = web.AppRunner(comfy_app)
+                await comfy_runner.setup()
+                comfy_site = web.TCPSite(comfy_runner, "127.0.0.1", 0)
+                await comfy_site.start()
+                comfy_port = comfy_site._server.sockets[0].getsockname()[1]
+                port_holder["port"] = comfy_port
+                comfy_base = f"http://127.0.0.1:{comfy_port}"
+
+                # Start local fixed reverse proxy pointing at auth-protected mock ComfyUI
+                proxy_cfg_path = root / "proxy.json"
+                proxy_app = local_proxy.create_proxy_app(
+                    {
+                        "upstream_url": comfy_base,
+                        "api_key": "top-secret-token",
+                        "http_proxy": "",
+                    },
+                    config_path=proxy_cfg_path,
+                )
+                proxy_runner = web.AppRunner(proxy_app)
+                await proxy_runner.setup()
+                proxy_site = web.TCPSite(proxy_runner, "127.0.0.1", 0)
+                await proxy_site.start()
+                proxy_port = proxy_site._server.sockets[0].getsockname()[1]
+                proxy_base = f"http://127.0.0.1:{proxy_port}"
+
+                os.environ["H3_API_KEY"] = "top-secret-token"
+                os.environ["H3_ALLOW_PUBLIC_VIEW_OUTPUT"] = "0"
+                try:
+                    async with aiohttp.ClientSession(trust_env=False) as client:
+                        cf_hdr = {"CF-Ray": "ray-1", "CF-Connecting-IP": "8.8.8.8"}
+                        # Direct public (Cloudflare) requests without key -> 401 on EVERY route
+                        for path in ("/", "/system_stats", "/view?filename=a.mp4&type=output", "/v1/models", "/v1/h3-image/health"):
+                            async with client.get(f"{comfy_base}{path}", headers=cf_hdr) as r:
+                                self.assertEqual(r.status, 401, f"Expected 401 for public {path}")
+                        async with client.post(f"{comfy_base}/prompt", json={}, headers=cf_hdr) as r:
+                            self.assertEqual(r.status, 401)
+
+                        # Pure loopback and Colab built-in proxy -> 200 without key
+                        async with client.get(f"{comfy_base}/system_stats") as r:
+                            self.assertEqual(r.status, 200)
+                        async with client.get(
+                            f"{comfy_base}/",
+                            headers={
+                                "X-Forwarded-For": "10.0.0.1",
+                                "Host": "8188-m-s-abc.colab.googleusercontent.com",
+                            },
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+
+                        # Public view toggle allows ONLY type=output with plain filename
+                        os.environ["H3_ALLOW_PUBLIC_VIEW_OUTPUT"] = "1"
+                        async with client.get(
+                            f"{comfy_base}/view?filename=out.mp4&type=output", headers=cf_hdr
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                        async with client.get(
+                            f"{comfy_base}/view?filename=secret.png&type=input", headers=cf_hdr
+                        ) as r:
+                            self.assertEqual(r.status, 401)
+                        async with client.get(
+                            f"{comfy_base}/view?filename=../etc/passwd&type=output", headers=cf_hdr
+                        ) as r:
+                            self.assertEqual(r.status, 401)
+                        os.environ["H3_ALLOW_PUBLIC_VIEW_OUTPUT"] = "0"
+
+                        # Now enforce auth even on loopback so local_proxy MUST inject credentials
+                        os.environ["H3_AUTH_REQUIRE_ALL"] = "1"
+                        async with client.get(f"{comfy_base}/view?filename=out.mp4&type=output") as r:
+                            self.assertEqual(r.status, 401)
+
+                        # Through local_proxy WITHOUT caller headers -> 200 on UI, /prompt, /view, /v1/models!
+                        async with client.get(f"{proxy_base}/view?filename=out.mp4&type=output") as r:
+                            self.assertEqual(r.status, 200)
+                            self.assertEqual(await r.read(), sample_out)
+                        async with client.get(f"{proxy_base}/v1/models") as r:
+                            self.assertEqual(r.status, 200)
+                        async with client.post(f"{proxy_base}/prompt", json={"prompt": {}}) as r:
+                            self.assertEqual(r.status, 200)
+
+                        # Hot-switch upstream URL via admin endpoint
+                        async with client.post(
+                            f"{proxy_base}/_proxy/config",
+                            json={"upstream_url": "https://new-demo.trycloudflare.com"},
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                            st = await r.json()
+                            self.assertEqual(st["upstream_url"], "https://new-demo.trycloudflare.com")
+                            self.assertTrue(st["api_key_configured"])
+                            self.assertNotIn("top-secret-token", json.dumps(st))
+                finally:
+                    for env_k in ("H3_API_KEY", "H3_ALLOW_PUBLIC_VIEW_OUTPUT", "H3_AUTH_REQUIRE_ALL"):
+                        os.environ.pop(env_k, None)
+                    await proxy_runner.cleanup()
+                    await comfy_runner.cleanup()
 
         asyncio.run(_run())
 

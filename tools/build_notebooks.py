@@ -275,29 +275,33 @@ def without(cell, *snippets):
 
 HEAD_BASIC = md("""# MiniMax H3｜ComfyUI 基礎版 + OpenAI 生圖 API（Colab）
 
-在 Colab 上裝好 ComfyUI 與 MiniMax H3 模型組，並內建 **P-H3-Image 生圖／多圖編輯權重** 與 **同埠 OpenAI 相容生圖 API**（掛在 ComfyUI 的 `8188` 埠上，同一條 `trycloudflare` 網址可同時供 DramaClaw 跑 ComfyUI 影片與 OpenAI 生圖）。
+在 Colab 上裝好 ComfyUI 與 MiniMax H3 模型組，內建 **P-H3-Image 生圖／多圖編輯權重**、**同埠 OpenAI 相容生圖 API**、**全站認證碼保護** 與 **Google Drive 產物轉存**。
 由上往下依序執行。**執行階段請選 L4 GPU**（A100 也可以但很耗點數；T4 跑不動）。
 
 | 步驟 | 做什麼 | 時間（L4 實測） |
 |---|---|---|
-| ① 檢查＋安裝 | GPU／驅動不符就停下，不安裝；通過才裝 ComfyUI＋節點管理器＋ListHelper＋OpenAI 生圖 API 擴充 | 約 1 分鐘 |
-| ② 啟動 | 背景啟動 ComfyUI（含 `/v1/images/generations`、`/v1/images/edits`），預設自動將圖片／影片產物存到 Google Drive | 約 1 分鐘 |
-| ③ 開介面 | Colab 內建代理（推薦）；③-b 是 cloudflare 備援（提供給 DramaClaw / 外部 API 用） | 數秒 |
+| ① 檢查＋安裝 | GPU／驅動不符就停下；通過才裝 ComfyUI＋節點管理器＋ListHelper＋OpenAI 生圖 API 與全站鑑權擴充 | 約 1 分鐘 |
+| ② 啟動 | 背景啟動 ComfyUI（含 `/v1/images/generations`、`/v1/images/edits`、全站 `H3_API_KEY` 認證碼、Drive 產物轉存） | 約 1 分鐘 |
+| ③ 開介面 | Colab 內建代理（推薦，免密碼，走本人 Google 帳號）；③-b 是 cloudflare 隧道（供 DramaClaw / 本機反代接入） | 數秒 |
 | ④ 下載模型 | H3 影片基礎組約 37 GB ＋ 預設勾選 `INSTALL_IMAGE`（P-H3-Image 生圖權重約 10 GB，共約 47 GB） | 約 1–2 分鐘 |
 
-**DramaClaw 接入方式（同一條 ③-b 的 `trycloudflare` 網址）**：
-- **生圖（文生圖／多圖參考編輯）**：在「設定 → 模型與渠道 → 自訂 → 渠道管理」新增 **Advanced Custom**，Base URL 填 `https://xxxx.trycloudflare.com`，模型選 `p-h3-image`（或映射到 `LingShan-G2`）。
-- **生影片**：新增 **ComfyUI** 渠道，Base URL 填同一個網址，將模板中的 UNET / 影片 VAE 名稱改為本機下載的檔名即可。
+**推薦 DramaClaw 固定地址接入（零網域、零伺服器）**：
+1. 在本機啟動固定反代：`python tools/local_proxy.py serve --api-key "<你的H3_API_KEY>"`
+2. DramaClaw 中 **Advanced Custom（生圖）** 與 **ComfyUI（影片）** 兩個渠道的 Base URL 永遠固定填 `http://host.docker.internal:8189`（不需重改配置）；
+3. 每次 Colab 重啟跑完 ③-b 後，在本機執行一行熱切換即可：`python tools/local_proxy.py set https://新網址.trycloudflare.com`（若自有 Cloudflare 網域，也可在密鑰設 `CF_TUNNEL_TOKEN` 直接固定公網網域）。
+
+**Colab 密鑰建議（左側欄 🔑）**：
+- `HF_TOKEN`（唯讀）：避免 Hugging Face 下載限速
+- `H3_API_KEY`（強烈建議）：全站公網認證碼，開啟後外網存取 ComfyUI 與生圖 API 均需攜帶 `Authorization: Bearer` 或 `X-API-Key`
+- `CF_TUNNEL_TOKEN`（選用）：Cloudflare Named Tunnel Token；留空自動回退臨時 `trycloudflare.com`
 
 想直接做「會說話的數字人」：改開同一個 repo 的 `H3_Digital_Human.ipynb`。
-
-**Hugging Face 權杖（建議）**：左側欄「🔑 密鑰」新增 `HF_TOKEN`（請用**唯讀**權杖），並開啟「筆記本存取權」。如需保護生圖 API，也可在密鑰或 ② 中設定 `H3_IMAGE_API_KEY`。
 
 模型：`Minimax-h3_Singularity_x_10Eros-Max_PRISM`（int8，加速已融合，6 步）＋官方 Qwen3-VL 文字編碼器與 VAE＋[PrunaAI P-H3-Image](https://huggingface.co/PrunaAI/P-H3-Image-Comfy)（掛在同一顆 H3 模型上）。授權依照各來源模型。
 
 最新版：<https://github.com/dseditor/minimax-h3-colab>""")
 
-C1_BASIC = code("#@title ① 檢查環境＋安裝 ComfyUI 與 OpenAI 生圖 API 擴充（GPU 或驅動不符就停下，不會安裝）\nFIX_SRC = " + repr(fix_src) + "\nIMAGE_API_SRC = " + repr(image_api_src) + """
+C1_BASIC = code("#@title ① 檢查環境＋安裝 ComfyUI、OpenAI 生圖 API 與全站認證擴充（GPU 或驅動不符就停下）\nFIX_SRC = " + repr(fix_src) + "\nIMAGE_API_SRC = " + repr(image_api_src) + """
 import torch, shutil, subprocess, sys, os
 from pathlib import Path
 if not torch.cuda.is_available():
@@ -314,20 +318,21 @@ if int(drv.split('.')[0]) < 580:
 if free_gib < 55:
     print(f'⚠️ 可用磁碟僅 {free_gib} GiB，同時裝 H3 影片＋P-H3-Image 約需 47 GB，空間較緊')
 print('✅ 環境檢查通過，開始安裝')
-# HF 權杖與可選 API 密鑰先放進環境變數：之後啟動的 ComfyUI 都會沿用
+# 讀取 Colab 密鑰（HF_TOKEN / H3_API_KEY / CF_TUNNEL_TOKEN）
 try:
     from google.colab import userdata
     os.environ['HF_TOKEN'] = userdata.get('HF_TOKEN'); print('已讀到 HF_TOKEN')
 except Exception:
     print('沒有設定 HF_TOKEN，之後改用匿名下載（人多時可能被限速）')
-try:
-    from google.colab import userdata
-    _k = (userdata.get('H3_IMAGE_API_KEY') or '').strip()
-    if _k:
-        os.environ['H3_IMAGE_API_KEY'] = _k
-        print('已從密鑰讀到 H3_IMAGE_API_KEY（OpenAI 生圖 API 將啟用 Bearer 驗證）')
-except Exception:
-    pass
+for _secret_name in ('H3_API_KEY', 'H3_IMAGE_API_KEY', 'CF_TUNNEL_TOKEN'):
+    try:
+        from google.colab import userdata
+        _val = (userdata.get(_secret_name) or '').strip()
+        if _val:
+            os.environ[_secret_name] = _val
+            print(f'已從密鑰讀到 {_secret_name}')
+    except Exception:
+        pass
 COMFY = Path('/content/ComfyUI')
 if not COMFY.exists():
     subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/Comfy-Org/ComfyUI.git', str(COMFY)], check=True)
@@ -345,11 +350,11 @@ subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', str(LH / 're
 FIX = COMFY / 'custom_nodes' / 'colab_userdata_slash_fix'
 FIX.mkdir(parents=True, exist_ok=True)
 (FIX / '__init__.py').write_text(FIX_SRC, encoding='utf-8')
-# 同埠 OpenAI 相容生圖／多圖編輯 API（/v1/models、/v1/images/generations、/v1/images/edits）
+# 同埠 OpenAI 相容生圖／多圖編輯 API + 全站認證碼中介軟體（custom_nodes/h3_openai_image_api）
 IMG_API = COMFY / 'custom_nodes' / 'h3_openai_image_api'
 IMG_API.mkdir(parents=True, exist_ok=True)
 (IMG_API / '__init__.py').write_text(IMAGE_API_SRC, encoding='utf-8')
-print('✅ 已安裝同埠 OpenAI 生圖 API 擴充（custom_nodes/h3_openai_image_api）')
+print('✅ 已安裝同埠 OpenAI 生圖 API 與全站認證擴充（custom_nodes/h3_openai_image_api）')
 # 節點管理器（ComfyUI-Manager 已併入官方，用 pip 套件＋啟動旗標 --enable-manager）
 if (COMFY / 'manager_requirements.txt').exists():
     subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', str(COMFY / 'manager_requirements.txt')], check=True)
@@ -358,13 +363,15 @@ out = subprocess.run([sys.executable, '-c', 'import torch;print(torch.__version_
 print('ComfyUI 會用的 PyTorch：', out.stdout.strip(), out.stderr[-300:])
 """)
 
-C2_BASIC = code("""#@title ② 啟動 ComfyUI（背景執行，含 OpenAI 生圖 API 與 Google Drive 產物轉存）
+C2_BASIC = code("""#@title ② 啟動 ComfyUI（背景執行，含 OpenAI 生圖 API、全站認證碼與 Google Drive 產物轉存）
 #@markdown **產物自動轉存 Google Drive**：勾選後 ComfyUI 產出的所有圖片與影片直接存到「我的雲端硬碟/`DRIVE_OUTPUT_DIR`」，Colab 關機也不會遺失。
 SAVE_TO_DRIVE = True  #@param {type:"boolean"}
 DRIVE_OUTPUT_DIR = "H3_output"  #@param {type:"string"}
-#@markdown **可選生圖 API 密鑰**：留空則沿用 Colab 密鑰 `H3_IMAGE_API_KEY`（皆未設時不驗證 Bearer Token）。
-IMAGE_API_KEY = ""  #@param {type:"string"}
-#@markdown **強制回傳 base64（建議 DramaClaw 勾選）**：直接把圖片透過 JSON 回傳，避免 DramaClaw API 容器無代理時無法回拉公網圖片 URL；取消則依請求 `response_format` 回傳 `url` 或 `b64_json`。
+#@markdown 🔐 **全站公網認證碼（強烈建議設定）**：留空則沿用 Colab 密鑰 `H3_API_KEY`（或舊名 `H3_IMAGE_API_KEY`）；設定後公網存取 ComfyUI 與 OpenAI 生圖 API 一律驗證 `Authorization: Bearer` / `X-API-Key`（Colab 內建代理 ③ 不受影響）。
+API_KEY = ""  #@param {type:"string"}
+#@markdown **公開放行成品 `/view`（使用本機反代 `local_proxy.py` 時保持關閉即可 100% 鎖死）**：僅在「開了認證碼＋不走本機反代＋DramaClaw 直連公網域名下載影片」時勾選。
+ALLOW_PUBLIC_VIEW_OUTPUT = False  #@param {type:"boolean"}
+#@markdown **強制回傳 base64（建議 DramaClaw 勾選）**：直接把圖片透過 JSON 回傳；取消則依請求 `response_format` 回傳 `url` 或 `b64_json`。
 RETURN_B64 = True  #@param {type:"boolean"}
 import subprocess, time, urllib.request, json, sys, os
 # --enable-cors-header：經 cloudflare 通道開介面時，瀏覽器的 Origin（trycloudflare 網址）
@@ -389,9 +396,20 @@ if SAVE_TO_DRIVE:
     except Exception as e:
         print('⚠️ 沒有掛上 Google Drive（', e, '）：這次的圖片／影片只會存在 Colab 暫存空間')
 output_root.mkdir(parents=True, exist_ok=True)
-env = dict(os.environ, H3_COMFY_PORT='8188', H3_IMAGE_FORCE_B64='1' if RETURN_B64 else '0')
-if IMAGE_API_KEY.strip():
-    env['H3_IMAGE_API_KEY'] = IMAGE_API_KEY.strip()
+OUTPUT_ROOT = output_root
+effective_key = API_KEY.strip() or os.environ.get('H3_API_KEY', '').strip() or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+env = dict(
+    os.environ,
+    H3_COMFY_PORT='8188',
+    H3_IMAGE_FORCE_B64='1' if RETURN_B64 else '0',
+    H3_ALLOW_PUBLIC_VIEW_OUTPUT='1' if ALLOW_PUBLIC_VIEW_OUTPUT else '0',
+)
+if effective_key:
+    env['H3_API_KEY'] = effective_key
+    env['H3_IMAGE_API_KEY'] = effective_key
+else:
+    env.pop('H3_API_KEY', None)
+    env.pop('H3_IMAGE_API_KEY', None)
 log = open('/content/comfyui.log', 'w')
 cmd = [
     sys.executable, 'main.py',
@@ -411,7 +429,11 @@ else:
     raise RuntimeError('ComfyUI 沒有啟動成功，看上面的紀錄')
 try:
     h = json.loads(urllib.request.urlopen('http://127.0.0.1:8188/v1/h3-image/health', timeout=5).read())
-    print('🖼 OpenAI 生圖 API 已掛載（/v1/images/generations、/v1/images/edits）| 權重就緒：', h.get('ready'), '| 驗證：', h.get('auth_enabled'))
+    print(
+        '🖼 OpenAI 生圖 API 已掛載 | 權重就緒：', h.get('ready'),
+        '| 🔐 全站公網認證：', '已開啟' if h.get('site_auth_enabled') else '未開啟（建議設定 H3_API_KEY）',
+        '| /view 公開放行：', h.get('allow_public_view_output'),
+    )
     if not h.get('ready'):
         print('   尚缺權重（跑完 ④ 即可生圖）：', ', '.join(h.get('missing') or []))
 except Exception as e:
@@ -423,12 +445,12 @@ from google.colab import files
 files.download('/content/H3_digital_human.json')
 """)
 
-C3B_BASIC = code("""#@title ③-b（備援 / DramaClaw 接入）用 cloudflare 網址對外提供 ComfyUI + OpenAI 生圖 API
-# 會產生一個 trycloudflare 網址，同時提供：
-#   1) ComfyUI 介面與 API（給 DramaClaw「ComfyUI 影片渠道」用）
-#   2) OpenAI 相容生圖 API（給 DramaClaw「Advanced Custom 生圖渠道」用）
-# ⚠️ 網址沒有設定密鑰時拿到的人都能用你的 GPU —— 不要貼到公開的地方。
-import subprocess, re, time, json, urllib.request
+C3B_BASIC = code("""#@title ③-b（對外隧道 / 本機固定反代接入）啟動 Cloudflare Tunnel
+#@markdown **選用：Cloudflare Named Tunnel Token（固定公網網域用）**：留空則沿用 Colab 密鑰 `CF_TUNNEL_TOKEN`；皆留空時自動走免網域臨時 `trycloudflare.com`（搭配本機固定反代 `tools/local_proxy.py`）。
+CF_TUNNEL_TOKEN = ""  #@param {type:"string"}
+#@markdown 若使用 Named Tunnel，可填你的固定網域（如 `https://h3.example.com`）便於列印接入指令。
+FIXED_PUBLIC_URL = ""  #@param {type:"string"}
+import subprocess, re, time, json, os, urllib.request
 if not Path('/content/cloudflared').exists():
     subprocess.run(['wget', '-q', '-O', '/content/cloudflared',
                     'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'], check=True)
@@ -437,24 +459,48 @@ if not Path('/content/cloudflared').exists():
 if 'tun' in globals() and tun.poll() is None:
     tun.terminate(); tun.wait()
 open('/content/cloudflared.log', 'w').close()
-tun = subprocess.Popen(['/content/cloudflared', 'tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:8188'],
-                       stdout=open('/content/cloudflared.log', 'a'), stderr=subprocess.STDOUT)
+token = CF_TUNNEL_TOKEN.strip() or os.environ.get('CF_TUNNEL_TOKEN', '').strip()
 url = None
-for i in range(60):
-    time.sleep(1)
-    m = re.search(r'https://[a-z0-9-]+\\.trycloudflare\\.com', open('/content/cloudflared.log').read())
-    if m:
-        url = m.group(0); break
-if url:
-    print('👉 ComfyUI 介面 / DramaClaw ComfyUI 影片渠道 Base URL：', url)
-    print('👉 DramaClaw 生圖渠道（Advanced Custom）Base URL：   ', url)
-    print('👉 標準 OpenAI SDK Base URL：                        ', url + '/v1')
-    print('👉 生圖 API 健康檢查：                                ', url + '/v1/h3-image/health')
+if token:
+    tun = subprocess.Popen(
+        ['/content/cloudflared', 'tunnel', '--no-autoupdate', 'run', '--token', token],
+        stdout=open('/content/cloudflared.log', 'a'),
+        stderr=subprocess.STDOUT,
+    )
+    time.sleep(4)
+    url = FIXED_PUBLIC_URL.strip().rstrip('/') or '(已啟動 Cloudflare Named Tunnel，請使用你在 Zero Trust 設定的固定網域)'
+    print('✅ Cloudflare Named Tunnel 已啟動（固定網域模式）')
+    print('👉 固定網域：', url)
 else:
-    print('（沒拿到網址，看 /content/cloudflared.log）')
+    tun = subprocess.Popen(
+        ['/content/cloudflared', 'tunnel', '--no-autoupdate', '--url', 'http://127.0.0.1:8188'],
+        stdout=open('/content/cloudflared.log', 'a'),
+        stderr=subprocess.STDOUT,
+    )
+    for i in range(60):
+        time.sleep(1)
+        m = re.search(r'https://[a-z0-9-]+\\.trycloudflare\\.com', open('/content/cloudflared.log').read())
+        if m:
+            url = m.group(0); break
+    if url:
+        print('👉 本次臨時隧道網址：', url)
+        print('👉 本機固定反代一行熱切換：')
+        print(f'   python tools/local_proxy.py set {url}')
+        print('👉 DramaClaw 永久固定填寫的 Base URL（透過本機反代）：http://host.docker.internal:8189')
+    else:
+        print('（沒拿到網址，看 /content/cloudflared.log）')
+if url and url.startswith('https://') and 'OUTPUT_ROOT' in globals():
+    try:
+        (Path(OUTPUT_ROOT) / 'current_url.txt').write_text(url + '\\n', encoding='utf-8')
+        print('📝 已記錄最新網址至：', Path(OUTPUT_ROOT) / 'current_url.txt')
+    except Exception:
+        pass
 try:
     h = json.loads(urllib.request.urlopen('http://127.0.0.1:8188/v1/h3-image/health', timeout=5).read())
-    print('🖼 生圖權重狀態：', '✅ 已就緒（可直接呼叫生圖 API）' if h.get('ready') else '⏳ 尚未下載，請接著執行 ④')
+    print(
+        '🖼 生圖權重狀態：', '✅ 已就緒' if h.get('ready') else '⏳ 尚未下載，請接著執行 ④',
+        '| 🔐 全站公網認證：', '✅ 已開啟' if h.get('site_auth_enabled') else '⚠️ 未開啟（建議設定 H3_API_KEY）',
+    )
 except Exception:
     pass
 """)
