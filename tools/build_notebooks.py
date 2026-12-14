@@ -15,6 +15,16 @@ image_api_src = io.open('tools/h3_openai_image_api.py', encoding='utf-8').read()
 llm_presets_src = io.open('tools/colab_llm/presets.py', encoding='utf-8').read()
 llm_check_gpu_src = io.open('tools/colab_llm/check_gpu.py', encoding='utf-8').read()
 llm_remote_deploy_src = io.open('tools/colab_llm/remote_deploy.py', encoding='utf-8').read()
+import sys as _sys
+_sys.path.insert(0, os.path.join(ROOT, 'tools', 'colab_llm'))
+import presets as _llm_preset_mod
+_sc_zh = {'re': '逆向', 'code': 'Code', 'writing': '写作'}
+_llm_preset_options = [
+    f"{k} | {v['gpu']} | {v['model']} ({'+'.join(_sc_zh.get(s, s) for s in v['scenarios'])})"
+    for k, v in _llm_preset_mod.PRESETS.items()
+]
+_llm_preset_default = _llm_preset_options[0]
+_llm_preset_param_json = json.dumps(_llm_preset_options, ensure_ascii=False)
 ui_wf = io.open('workflows/H3_digital_human.json', encoding='utf-8').read()
 sample_prompt = api['7']['inputs']['prompt']
 api['7']['inputs']['prompt'] = ''
@@ -982,8 +992,9 @@ C1_LLM = code(
     "LLM_PRESETS_SRC = " + repr(llm_presets_src) + "\n"
     "LLM_CHECK_GPU_SRC = " + repr(llm_check_gpu_src) + "\n"
     "LLM_REMOTE_DEPLOY_SRC = " + repr(llm_remote_deploy_src) + "\n"
-    """#@markdown **选择预设（6 套合并精简版：L4 / A100 / G4）**：
-PRESET = "l4-re-code"  #@param ["l4-re-code", "l4-writing", "a100-all", "g4-re", "g4-code", "g4-writing"]
+    "#@markdown **选择预设（格式：`预设名 | 目标卡型 | 模型 (适用场景)`）**：\n"
+    f"PRESET = {json.dumps(_llm_preset_default, ensure_ascii=False)}  #@param {_llm_preset_param_json}\n"
+    """#@markdown ℹ️ 选完运行本格后，下方会**先打印所选预设的卡型、模型、上下文与定位说明**，再执行前置验卡。
 #@markdown 🔐 **API 鉴权 Key（强烈建议保留鉴权）**：留空优先读 Colab 密鑰 `LLM_API_KEY`，仍空则自动生成随机 `sk-colab-...` Key。
 API_KEY = ""  #@param {type:"string"}
 #@markdown **挂载 Google Drive 缓存模型/二进制**：开启后模型存在 `我的云端硬盘/ollama_models` 等目录，重开 Colab 免重复下载。
@@ -1014,10 +1025,12 @@ import check_gpu as _llm_check_gpu
 _llm_presets = importlib.reload(_llm_presets)
 _llm_check_gpu = importlib.reload(_llm_check_gpu)
 
-cfg = _llm_presets.get_preset(PRESET)
+preset_key = PRESET.split('|', 1)[0].strip()
+cfg = _llm_presets.get_preset(preset_key)
+tier_info = _llm_presets.GPU_TIERS[cfg['gpu']]
 engine = OVERRIDE_ENGINE.strip().lower() or cfg['engine']
 model = OVERRIDE_MODEL.strip() or cfg['model']
-alias = cfg.get('alias') or PRESET
+alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
@@ -1028,6 +1041,15 @@ repeat_penalty = (
     if float(OVERRIDE_REPEAT_PENALTY) > 0
     else cfg.get('repeat_penalty')
 )
+
+print('=== 📋 当前所选预设信息 ===')
+print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios'])})")
+print(f"  目标卡型    : {cfg['gpu']} — {tier_info['label']} (参考 {tier_info['cu_per_hour']} CU/hr)")
+print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
+print(f"  上下文/并发 : {num_ctx} / {num_parallel} | 默认温度：{temperature} | repeat_penalty：{repeat_penalty}")
+print(f"  最低资源    : 显存 >= {cfg['min_vram_gb']:.0f} GiB | 建议磁盘 >= {cfg['min_disk_gb']:.0f} GiB")
+print(f"  定位说明    : {cfg['description']}")
+print()
 
 probe = _llm_check_gpu.probe_gpu_and_system('/content')
 gpu_res = _llm_check_gpu.evaluate_gpu(
@@ -1042,9 +1064,11 @@ gpu_res = _llm_check_gpu.evaluate_gpu(
 print(_llm_check_gpu.format_report(gpu_res))
 if not gpu_res['ok']:
     raise RuntimeError(
-        '前置验卡未通过（未安装任何组件）！请到「代码执行程序 → 更改运行时类型」切换为 '
+        '前置验卡未通过（未安装任何组件）！当前预设 '
+        + preset_key
+        + ' 需要 '
         + cfg['gpu']
-        + ' GPU 后重跑 ①。'
+        + ' GPU，请到「代码执行程序 → 更改运行时类型」切换后重跑 ①。'
     )
 
 # 读取 Colab 密鑰（LLM_API_KEY / HF_TOKEN / CF_TUNNEL_TOKEN）
@@ -1074,7 +1098,7 @@ LLM_EFFECTIVE_KEY = (
 )
 
 LLM_DEPLOY_CFG = {
-    'preset': PRESET,
+    'preset': preset_key,
     'engine': engine,
     'model': model,
     'alias': alias,
@@ -1101,12 +1125,10 @@ LLM_DEPLOY_CFG = {
     json.dumps(LLM_DEPLOY_CFG, ensure_ascii=False, indent=2), encoding='utf-8'
 )
 
-print('\\n=== ✅ 验卡通过，部署配置已生成 ===')
-print(f"  预设 / 场景 : {PRESET} ({'+'.join(cfg['scenarios'])})")
-print(f"  目标 GPU    : {cfg['gpu']} | 实际：{gpu_res['gpu']['name']} ({gpu_res['gpu']['vram_gib']:.1f} GiB)")
-print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
-print(f"  上下文/并发 : {num_ctx} / {num_parallel} | 温度：{temperature} | repeat_penalty：{repeat_penalty}")
+print('\\n=== ✅ 验卡通过，部署配置已就绪 ===')
+print(f"  实际显卡    : {gpu_res['gpu']['name']} ({gpu_res['gpu']['vram_gib']:.1f} GiB)")
 print(f"  API 鉴权    : ✅ 已开启 ({LLM_EFFECTIVE_KEY[:8]}...{LLM_EFFECTIVE_KEY[-4:]})")
+print(f"  Drive 缓存  : {'✅ 已挂载' if (USE_DRIVE_CACHE and Path('/content/drive/MyDrive').is_dir()) else '未开启（使用本地临时盘）'}")
 print('👉 请继续执行 ② 启动 LLM 引擎与内置 OpenAI API 隧道。')
 """
 )

@@ -161,8 +161,8 @@ class PresetAndSpecTests(unittest.TestCase):
         for idx, cell in enumerate(code_cells):
             compile(cell["source"], f"Colab_LLM_API.ipynb:code{idx}", "exec")
         c1_src = code_cells[0]["source"]
-        for preset_name in presets.PRESETS:
-            self.assertIn(f'"{preset_name}"', c1_src)
+        for preset_name, cfg in presets.PRESETS.items():
+            self.assertIn(f'"{preset_name} | {cfg["gpu"]} | {cfg["model"]} ', c1_src)
 
 
 class AuthProxyTests(unittest.TestCase):
