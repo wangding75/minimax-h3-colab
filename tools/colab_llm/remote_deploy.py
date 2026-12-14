@@ -1,0 +1,1012 @@
+# -*- coding: utf-8 -*-
+"""Remote Google Colab LLM deployer (GPU guard FIRST -> Ollama / vLLM / llama.cpp -> Cloudflared).
+
+Designed to run either:
+  1. Directly inside a Google Colab cell / SSH shell, OR
+  2. Uploaded and driven by local `colab_llm.py` (`--background` + `--status` polling).
+
+Key safety guarantees:
+  - ALWAYS runs GPU verification (`check_gpu.py`) BEFORE installing packages or pulling weights.
+    If Colab silently downgraded to Tesla T4 or wrong tier, exits immediately with code 2.
+  - Protects ALL 3 engines with Bearer / X-API-Key authentication before exposing via cloudflared
+    (vLLM & llama.cpp use native `--api-key`; Ollama gets a built-in stdlib streaming auth proxy).
+  - Never pipes `cloudflared` stdout (writes `--logfile` instead) so tunnels never stall.
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import http.client
+import http.server
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import check_gpu  # noqa: E402
+
+try:
+    import presets as preset_mod  # noqa: E402
+except ImportError:
+    preset_mod = None  # type: ignore[assignment]
+
+DEFAULT_WORK_DIR = Path("/content/colab_llm")
+HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    }
+)
+TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+
+def mask_secret(value: str) -> str:
+    clean = str(value or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= 8:
+        return "*" * len(clean)
+    return f"{clean[:4]}...{clean[-4:]}"
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def stop_pid(pid: int | None) -> None:
+    if not pid or pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(10):
+            if not pid_alive(pid):
+                return
+            time.sleep(0.2)
+        if hasattr(signal, "SIGKILL"):
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- Built-in Auth Proxy (for Ollama)
+def check_auth_headers(headers: Any, expected_key: str) -> bool:
+    if not expected_key:
+        return True
+    auth = str(headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        token = auth[7:].strip()
+        if token and hmac.compare_digest(token, expected_key):
+            return True
+    x_key = str(headers.get("X-API-Key") or "").strip()
+    if x_key and hmac.compare_digest(x_key, expected_key):
+        return True
+    return False
+
+
+def create_auth_proxy_server(
+    listen_host: str,
+    listen_port: int,
+    upstream_host: str,
+    upstream_port: int,
+    api_key: str,
+) -> http.server.ThreadingHTTPServer:
+    """Create a zero-dependency streaming HTTP/1.1 reverse proxy enforcing API key auth."""
+
+    class _AuthProxyHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+            self.end_headers()
+
+        def _forward(self) -> None:
+            if api_key and not check_auth_headers(self.headers, api_key):
+                self._send_json(
+                    401,
+                    {
+                        "error": {
+                            "message": "Unauthorized: missing or invalid API key (use Authorization: Bearer <key> or X-API-Key: <key>)",
+                            "type": "authentication_error",
+                            "code": "invalid_api_key",
+                        }
+                    },
+                )
+                return
+
+            body: bytes | None = None
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is not None:
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    length = 0
+                body = self.rfile.read(max(0, length)) if length > 0 else b""
+            elif "chunked" in str(self.headers.get("Transfer-Encoding") or "").lower():
+                chunks: list[bytes] = []
+                while True:
+                    size_line = self.rfile.readline()
+                    if not size_line:
+                        break
+                    chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
+                    if chunk_size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(chunk_size))
+                    self.rfile.readline()
+                body = b"".join(chunks)
+
+            fwd_headers: dict[str, str] = {}
+            for k, v in self.headers.items():
+                lk = k.lower()
+                if lk in HOP_BY_HOP or lk in ("authorization", "x-api-key", "content-length"):
+                    continue
+                fwd_headers[k] = v
+            if body is not None:
+                fwd_headers["Content-Length"] = str(len(body))
+
+            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=600)
+            try:
+                conn.request(self.command, self.path, body=body, headers=fwd_headers)
+                resp = conn.getresponse()
+                resp_headers = list(resp.getheaders())
+                content_len = resp.getheader("Content-Length")
+                is_chunked = content_len is None
+
+                self.send_response(resp.status, resp.reason)
+                has_cors = False
+                for k, v in resp_headers:
+                    lk = k.lower()
+                    if lk in HOP_BY_HOP or lk == "content-length":
+                        continue
+                    if lk == "access-control-allow-origin":
+                        has_cors = True
+                    self.send_header(k, v)
+                if not has_cors:
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                if is_chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    while True:
+                        chunk = resp.read1(4096)
+                        if not chunk:
+                            break
+                        self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii"))
+                        self.wfile.write(chunk)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                else:
+                    data = resp.read()
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    if data:
+                        self.wfile.write(data)
+                        self.wfile.flush()
+            except Exception as exc:
+                self._send_json(
+                    502,
+                    {
+                        "error": {
+                            "message": f"Upstream LLM proxy error: {exc}",
+                            "type": "server_error",
+                            "code": "upstream_error",
+                        }
+                    },
+                )
+            finally:
+                conn.close()
+
+        do_GET = _forward  # noqa: N815
+        do_POST = _forward  # noqa: N815
+        do_PUT = _forward  # noqa: N815
+        do_DELETE = _forward  # noqa: N815
+        do_HEAD = _forward  # noqa: N815
+
+    class _ReusableThreadingServer(http.server.ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return _ReusableThreadingServer((listen_host, listen_port), _AuthProxyHandler)
+
+
+# ---------------------------------------------------------------- State & Logging Helpers
+class DeployState:
+    def __init__(self, work_dir: Path) -> None:
+        self.work_dir = work_dir
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.work_dir / "state.json"
+        self.deploy_log = self.work_dir / "deploy.log"
+        self.engine_log = self.work_dir / "engine.log"
+        self.tunnel_log = self.work_dir / "tunnel.log"
+        self.data: dict[str, Any] = self.load()
+
+    def load(self) -> dict[str, Any]:
+        if self.state_path.is_file():
+            try:
+                return json.loads(self.state_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        return {}
+
+    def save(self, **updates: Any) -> dict[str, Any]:
+        self.data.update(updates)
+        self.data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        tmp = self.work_dir / "state.json.tmp"
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
+        return self.data
+
+    def log(self, msg: str) -> None:
+        line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+        print(line, flush=True)
+        with self.deploy_log.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def tail(self, path: Path, lines: int = 12) -> list[str]:
+        if not path.is_file():
+            return []
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return content[-lines:]
+        except Exception:
+            return []
+
+
+def _http_probe(url: str, headers: dict[str, str] | None = None, timeout: float = 5.0) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.status, resp.read(2048).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(512).decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 0, str(exc)
+
+
+def _run_logged(
+    cmd: list[str] | str,
+    state: DeployState,
+    *,
+    shell: bool = False,
+    env: dict[str, str] | None = None,
+    timeout: int | None = None,
+) -> None:
+    proc = subprocess.Popen(
+        cmd,
+        shell=shell,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    assert proc.stdout is not None
+    t0 = time.monotonic()
+    last_lines: list[str] = []
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip()
+        if line:
+            last_lines.append(line)
+            if len(last_lines) > 30:
+                last_lines.pop(0)
+            with state.deploy_log.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        if timeout and (time.monotonic() - t0) > timeout:
+            proc.kill()
+            raise TimeoutError(f"Command timed out after {timeout}s: {cmd}")
+    rc = proc.wait()
+    if rc != 0:
+        tail = "\n".join(last_lines[-12:])
+        raise RuntimeError(f"Command failed (exit {rc}): {cmd}\n{tail}")
+
+
+def _mount_drive_if_requested(enabled: bool, state: DeployState) -> Path | None:
+    if not enabled:
+        return None
+    drive_root = Path("/content/drive/MyDrive")
+    if drive_root.is_dir():
+        state.log(f"Google Drive 已挂载：{drive_root}")
+        return drive_root
+    try:
+        from google.colab import drive  # type: ignore
+
+        state.log("正在挂载 Google Drive 缓存目录...")
+        drive.mount("/content/drive")
+        if drive_root.is_dir():
+            return drive_root
+    except Exception as exc:
+        state.log(f"⚠️ 无法挂载 Google Drive（将改用本地临时存储）：{exc}")
+    return None
+
+
+def _ensure_cloudflared(state: DeployState) -> str:
+    existing = shutil.which("cloudflared")
+    if existing:
+        return existing
+    dst = Path("/usr/local/bin/cloudflared")
+    if dst.is_file():
+        dst.chmod(0o755)
+        return str(dst)
+    state.log("安装 cloudflared...")
+    _run_logged(
+        [
+            "bash",
+            "-lc",
+            "curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 "
+            "-o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared",
+        ],
+        state,
+        timeout=180,
+    )
+    return str(dst)
+
+
+def _start_cloudflared(
+    local_port: int,
+    state: DeployState,
+    *,
+    cf_tunnel_token: str = "",
+) -> tuple[int, str]:
+    old_pid = state.data.get("tunnel_pid")
+    if isinstance(old_pid, int):
+        stop_pid(old_pid)
+
+    bin_path = _ensure_cloudflared(state)
+    if state.tunnel_log.is_file():
+        state.tunnel_log.unlink()
+
+    if cf_tunnel_token:
+        state.log("启动 Cloudflare Named Tunnel（使用自定义固定域名 Token）...")
+        proc = subprocess.Popen(
+            [bin_path, "tunnel", "--logfile", str(state.tunnel_log), "run", "--token", cf_tunnel_token],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        time.sleep(3)
+        if proc.poll() is not None:
+            raise RuntimeError(f"cloudflared Named Tunnel 启动失败：\n" + "\n".join(state.tail(state.tunnel_log, 15)))
+        return proc.pid, "(Cloudflare Named Tunnel - 请使用你绑定的自定义域名)"
+
+    state.log(f"启动 Cloudflare Quick Tunnel -> http://127.0.0.1:{local_port} ...")
+    proc = subprocess.Popen(
+        [
+            bin_path,
+            "tunnel",
+            "--url",
+            f"http://127.0.0.1:{local_port}",
+            "--logfile",
+            str(state.tunnel_log),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 35.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                "cloudflared 异常退出：\n" + "\n".join(state.tail(state.tunnel_log, 15))
+            )
+        if state.tunnel_log.is_file():
+            text = state.tunnel_log.read_text(encoding="utf-8", errors="replace")
+            m = TRYCLOUDFLARE_RE.search(text)
+            if m:
+                return proc.pid, m.group(0)
+        time.sleep(1.0)
+    raise TimeoutError("等待 trycloudflare.com 隧道地址超时：\n" + "\n".join(state.tail(state.tunnel_log, 15)))
+
+
+def _wait_for_http_ready(
+    url: str,
+    proc: subprocess.Popen[Any] | None,
+    state: DeployState,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout_sec: int = 900,
+    label: str = "LLM 服务",
+) -> None:
+    deadline = time.monotonic() + timeout_sec
+    last_log_t = 0.0
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            tail = "\n".join(state.tail(state.engine_log, 25))
+            raise RuntimeError(f"{label} 进程提前退出 (code {proc.returncode})：\n{tail}")
+        code, _ = _http_probe(url, headers=headers, timeout=5.0)
+        if code == 200:
+            return
+        now = time.monotonic()
+        if now - last_log_t >= 15.0:
+            state.log(f"等待 {label} 就绪中（当前 HTTP={code}）...")
+            last_log_t = now
+        time.sleep(2.0)
+    tail = "\n".join(state.tail(state.engine_log, 25))
+    raise TimeoutError(f"等待 {label} 超时（{timeout_sec}s）：\n{tail}")
+
+
+# ---------------------------------------------------------------- Engine Deployers
+def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
+    state.save(stage="installing_ollama")
+    if not shutil.which("ollama"):
+        state.log("安装 Ollama...")
+        _run_logged(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"], state, timeout=300)
+
+    old_eng = state.data.get("engine_pid")
+    if isinstance(old_eng, int):
+        stop_pid(old_eng)
+    old_proxy = state.data.get("auth_proxy_pid")
+    if isinstance(old_proxy, int):
+        stop_pid(old_proxy)
+
+    env = dict(os.environ)
+    env.update(
+        {
+            "OLLAMA_HOST": "127.0.0.1:11434",
+            "OLLAMA_ORIGINS": "*",
+            "OLLAMA_FLASH_ATTENTION": "1",
+            "OLLAMA_KV_CACHE_TYPE": "q8_0",
+            "OLLAMA_KEEP_ALIVE": "30m",
+            "OLLAMA_NUM_PARALLEL": str(args.num_parallel),
+        }
+    )
+    if drive_root is not None:
+        models_dir = drive_root / "ollama_models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        env["OLLAMA_MODELS"] = str(models_dir)
+        state.log(f"Ollama 模型缓存目录：{models_dir}")
+
+    state.save(stage="starting_ollama")
+    state.log("启动 Ollama 后台服务（已开启 FlashAttention + KV Cache Q8_0）...")
+    eng_fh = state.engine_log.open("a", encoding="utf-8")
+    eng_proc = subprocess.Popen(
+        ["ollama", "serve"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=eng_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    _wait_for_http_ready(
+        "http://127.0.0.1:11434/api/tags",
+        eng_proc,
+        state,
+        timeout_sec=90,
+        label="Ollama",
+    )
+
+    state.save(stage="pulling_model")
+    state.log(f"拉取 Ollama 模型：{args.model}（首次可能需数分钟）...")
+    _run_logged(["ollama", "pull", args.model], state, env=env, timeout=1800)
+
+    served_model = args.alias or "my-llm"
+    modelfile_lines = [
+        f"FROM {args.model}",
+        f"PARAMETER num_ctx {int(args.ctx)}",
+        f"PARAMETER temperature {float(args.temperature)}",
+    ]
+    if args.repeat_penalty is not None:
+        modelfile_lines.append(f"PARAMETER repeat_penalty {float(args.repeat_penalty)}")
+    mf_path = state.work_dir / "Modelfile"
+    mf_path.write_text("\n".join(modelfile_lines) + "\n", encoding="utf-8")
+    state.save(stage="creating_alias")
+    state.log(f"创建长上下文衍生模型 {served_model} (num_ctx={args.ctx}, temp={args.temperature})...")
+    _run_logged(["ollama", "create", served_model, "-f", str(mf_path)], state, env=env, timeout=300)
+
+    expose_port = 11434
+    proxy_pid: int | None = None
+    if args.api_key:
+        expose_port = 11435
+        state.save(stage="starting_auth_proxy")
+        state.log(f"启动内置 Bearer 鉴权反代 127.0.0.1:{expose_port} -> 127.0.0.1:11434 ...")
+        proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
+        proxy_env = dict(os.environ, LLM_API_KEY=args.api_key)
+        proxy_proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--auth-proxy",
+                "--listen-port",
+                str(expose_port),
+                "--upstream-port",
+                "11434",
+            ],
+            env=proxy_env,
+            stdin=subprocess.DEVNULL,
+            stdout=proxy_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        proxy_pid = proxy_proc.pid
+        _wait_for_http_ready(
+            f"http://127.0.0.1:{expose_port}/v1/models",
+            proxy_proc,
+            state,
+            headers={"Authorization": f"Bearer {args.api_key}"},
+            timeout_sec=30,
+            label="Ollama Auth Proxy",
+        )
+    return expose_port, served_model, eng_proc.pid, proxy_pid
+
+
+def _deploy_vllm(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
+    state.save(stage="installing_vllm")
+    if not shutil.which("vllm"):
+        state.log("安装 vLLM（首次安装可能需 1–3 分钟）...")
+        _run_logged([sys.executable, "-m", "pip", "install", "-q", "vllm"], state, timeout=900)
+
+    old_eng = state.data.get("engine_pid")
+    if isinstance(old_eng, int):
+        stop_pid(old_eng)
+
+    env = dict(os.environ)
+    if args.hf_token:
+        env["HF_TOKEN"] = args.hf_token
+    if drive_root is not None:
+        hf_cache = drive_root / "hf_cache"
+        hf_cache.mkdir(parents=True, exist_ok=True)
+        env["HF_HOME"] = str(hf_cache)
+        state.log(f"Hugging Face 缓存目录：{hf_cache}")
+
+    port = 8000
+    cmd = [
+        "vllm",
+        "serve",
+        args.model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--dtype",
+        "auto",
+        "--gpu-memory-utilization",
+        str(args.gpu_memory_utilization),
+        "--max-model-len",
+        str(int(args.ctx)),
+        "--enable-prefix-caching",
+    ]
+    if args.api_key:
+        cmd.extend(["--api-key", args.api_key])
+    if args.quantization:
+        cmd.extend(["--quantization", args.quantization])
+    if args.tool_call_parser:
+        cmd.extend(["--enable-auto-tool-choice", "--tool-call-parser", args.tool_call_parser])
+
+    state.save(stage="starting_vllm")
+    state.log(f"启动 vLLM：{args.model} (max_model_len={args.ctx}, prefix_caching=on)...")
+    eng_fh = state.engine_log.open("a", encoding="utf-8")
+    eng_proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=eng_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    hdrs = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+    _wait_for_http_ready(
+        f"http://127.0.0.1:{port}/v1/models",
+        eng_proc,
+        state,
+        headers=hdrs,
+        timeout_sec=args.ready_timeout,
+        label="vLLM",
+    )
+    return port, args.model, eng_proc.pid, None
+
+
+def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
+    state.save(stage="installing_llamacpp")
+    bin_path = shutil.which("llama-server")
+    local_bin = Path("/content/llama.cpp/build/bin/llama-server")
+    drive_bin = (drive_root / "colab_llm_bin" / "llama-server") if drive_root is not None else None
+
+    if not bin_path and local_bin.is_file():
+        bin_path = str(local_bin)
+    if not bin_path and drive_bin is not None and drive_bin.is_file():
+        state.log(f"从 Google Drive 缓存复用 llama-server：{drive_bin}")
+        local_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(drive_bin, local_bin)
+        local_bin.chmod(0o755)
+        bin_path = str(local_bin)
+
+    if not bin_path:
+        state.log("克隆并编译 CUDA 版 llama.cpp (llama-server，首次约 5–8 分钟)...")
+        _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], state, timeout=180)
+        if not Path("/content/llama.cpp").exists():
+            _run_logged(
+                ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp", "/content/llama.cpp"],
+                state,
+                timeout=300,
+            )
+        _run_logged(
+            [
+                "cmake",
+                "-S",
+                "/content/llama.cpp",
+                "-B",
+                "/content/llama.cpp/build",
+                "-DGGML_CUDA=ON",
+                "-DLLAMA_CURL=ON",
+            ],
+            state,
+            timeout=300,
+        )
+        _run_logged(
+            [
+                "cmake",
+                "--build",
+                "/content/llama.cpp/build",
+                "--target",
+                "llama-server",
+                f"-j{os.cpu_count() or 4}",
+            ],
+            state,
+            timeout=1200,
+        )
+        bin_path = str(local_bin)
+        if drive_bin is not None and local_bin.is_file():
+            drive_bin.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(local_bin, drive_bin)
+            state.log(f"已缓存 llama-server 二进制到 Google Drive：{drive_bin}")
+
+    old_eng = state.data.get("engine_pid")
+    if isinstance(old_eng, int):
+        stop_pid(old_eng)
+
+    env = dict(os.environ)
+    if args.hf_token:
+        env["HF_TOKEN"] = args.hf_token
+    if drive_root is not None:
+        llama_cache = drive_root / "llama_cpp_cache"
+        llama_cache.mkdir(parents=True, exist_ok=True)
+        env["LLAMA_CACHE"] = str(llama_cache)
+
+    port = 8080
+    cmd = [
+        bin_path,
+        "-hf",
+        args.model,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "-ngl",
+        "99",
+        "-c",
+        str(int(args.ctx)),
+        "-fa",
+        "on",
+        "--cache-type-k",
+        "q8_0",
+        "--cache-type-v",
+        "q8_0",
+        "--jinja",
+    ]
+    if args.api_key:
+        cmd.extend(["--api-key", args.api_key])
+    if args.alias:
+        cmd.extend(["--alias", args.alias])
+
+    state.save(stage="starting_llamacpp")
+    state.log(f"启动 llama-server：-hf {args.model} (ctx={args.ctx}, flash-attn=on, KV=q8_0)...")
+    eng_fh = state.engine_log.open("a", encoding="utf-8")
+    eng_proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=eng_fh,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    hdrs = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+    _wait_for_http_ready(
+        f"http://127.0.0.1:{port}/v1/models",
+        eng_proc,
+        state,
+        headers=hdrs,
+        timeout_sec=args.ready_timeout,
+        label="llama-server",
+    )
+    return port, (args.alias or args.model), eng_proc.pid, None
+
+
+# ---------------------------------------------------------------- Orchestration
+def _apply_preset_defaults(args: argparse.Namespace) -> None:
+    if not args.preset:
+        return
+    if preset_mod is None:
+        raise RuntimeError("presets.py not found next to remote_deploy.py; pass explicit --engine/--model instead")
+    p = preset_mod.get_preset(args.preset)
+    if not args.expect_gpu:
+        args.expect_gpu = p["gpu"]
+    if not args.engine:
+        args.engine = p["engine"]
+    if not args.model:
+        args.model = p["model"]
+    if not args.alias:
+        args.alias = p.get("alias", "")
+    if args.ctx is None:
+        args.ctx = int(p["num_ctx"])
+    if args.temperature is None:
+        args.temperature = float(p["temperature"])
+    if args.repeat_penalty is None and "repeat_penalty" in p:
+        args.repeat_penalty = float(p["repeat_penalty"])
+    if args.min_vram_gb <= 0:
+        args.min_vram_gb = float(p.get("min_vram_gb", 0.0))
+    if args.min_disk_gb <= 0:
+        args.min_disk_gb = float(p.get("min_disk_gb", 0.0))
+    if not args.tool_call_parser and p.get("tool_call_parser"):
+        args.tool_call_parser = str(p["tool_call_parser"])
+    if not args.quantization and p.get("quantization"):
+        args.quantization = str(p["quantization"])
+
+
+def _run_gpu_guard(args: argparse.Namespace, state: DeployState) -> dict[str, Any]:
+    probe = check_gpu.probe_gpu_and_system(disk_path="/content")
+    res = check_gpu.evaluate_gpu(
+        probe,
+        expect_gpu=args.expect_gpu or None,
+        min_vram_gb=args.min_vram_gb,
+        min_cc=args.min_cc,
+        min_disk_gb=args.min_disk_gb,
+        allow_t4=args.allow_t4,
+        strict_disk=args.strict_disk,
+    )
+    print(check_gpu.format_report(res), flush=True)
+    print("GPU_CHECK_JSON " + json.dumps(res, ensure_ascii=False), flush=True)
+    state.save(
+        stage="gpu_checked",
+        status="running" if res["ok"] else "failed",
+        ok=res["ok"],
+        gpu_check=res,
+        error="" if res["ok"] else "; ".join(res.get("reasons") or []),
+    )
+    return res
+
+
+def _run_deploy_worker(args: argparse.Namespace, state: DeployState) -> int:
+    try:
+        state.save(
+            status="running",
+            ok=False,
+            stage="starting",
+            engine=args.engine,
+            model=args.model,
+            num_ctx=args.ctx,
+            temperature=args.temperature,
+            auth_enabled=bool(args.api_key),
+            api_key_preview=mask_secret(args.api_key),
+            error="",
+        )
+        drive_root = _mount_drive_if_requested(args.drive_cache, state)
+
+        if args.engine == "ollama":
+            expose_port, served_model, eng_pid, proxy_pid = _deploy_ollama(args, state, drive_root)
+        elif args.engine == "vllm":
+            expose_port, served_model, eng_pid, proxy_pid = _deploy_vllm(args, state, drive_root)
+        elif args.engine == "llamacpp":
+            expose_port, served_model, eng_pid, proxy_pid = _deploy_llamacpp(args, state, drive_root)
+        else:
+            raise ValueError(f"Unsupported engine: {args.engine}")
+
+        state.save(
+            stage="starting_tunnel",
+            local_port=expose_port,
+            served_model=served_model,
+            engine_pid=eng_pid,
+            auth_proxy_pid=proxy_pid,
+        )
+        tunnel_pid, public_url = _start_cloudflared(
+            expose_port,
+            state,
+            cf_tunnel_token=args.cf_tunnel_token,
+        )
+        openai_base = f"{public_url}/v1" if public_url.startswith("https://") else public_url
+        state.save(
+            status="ready",
+            ok=True,
+            stage="ready",
+            tunnel_pid=tunnel_pid,
+            public_url=public_url,
+            openai_base_url=openai_base,
+            error="",
+        )
+        state.log(f"✅ 部署完成！OpenAI Base URL: {openai_base} | Model: {served_model}")
+        print("LLM_DEPLOY_JSON " + json.dumps(state.data, ensure_ascii=False), flush=True)
+        return 0
+    except Exception as exc:
+        state.log(f"❌ 部署失败：{exc}")
+        state.save(status="failed", ok=False, stage="failed", error=str(exc))
+        print("LLM_DEPLOY_JSON " + json.dumps(state.data, ensure_ascii=False), flush=True)
+        return 1
+
+
+def _cmd_status(state: DeployState) -> int:
+    data = dict(state.load())
+    eng_pid = data.get("engine_pid")
+    tun_pid = data.get("tunnel_pid")
+    proxy_pid = data.get("auth_proxy_pid")
+    worker_pid = data.get("worker_pid")
+    data["engine_alive"] = pid_alive(eng_pid) if isinstance(eng_pid, int) else False
+    data["tunnel_alive"] = pid_alive(tun_pid) if isinstance(tun_pid, int) else False
+    data["auth_proxy_alive"] = pid_alive(proxy_pid) if isinstance(proxy_pid, int) else None
+    data["worker_alive"] = pid_alive(worker_pid) if isinstance(worker_pid, int) else False
+    data["log_tail"] = state.tail(state.deploy_log, 10)
+    data["engine_log_tail"] = state.tail(state.engine_log, 8)
+    print("LLM_STATUS_JSON " + json.dumps(data, ensure_ascii=False), flush=True)
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Colab remote LLM deployer (GPU guard first)")
+    ap.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR))
+    ap.add_argument("--config", default="", help="Optional JSON config file with deploy options")
+    ap.add_argument("--status", action="store_true", help="Print current deploy status JSON and exit")
+    ap.add_argument("--auth-proxy", action="store_true", help="Internal mode: run streaming Bearer auth proxy")
+    ap.add_argument("--listen-host", default="127.0.0.1")
+    ap.add_argument("--listen-port", type=int, default=11435)
+    ap.add_argument("--upstream-port", type=int, default=11434)
+
+    ap.add_argument("--preset", default="", help="Preset name from presets.py (e.g. code-l4, re-g4, writing-a100)")
+    ap.add_argument("--engine", default="", choices=("", "ollama", "vllm", "llamacpp"))
+    ap.add_argument("--model", default="", help="Model name (Ollama tag, HF repo for vLLM, or HF repo:quant for llama.cpp)")
+    ap.add_argument("--alias", default="", help="Served model alias (used for Ollama Modelfile / llama.cpp)")
+    ap.add_argument("--ctx", type=int, default=None, help="Context window (num_ctx / max-model-len)")
+    ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama Modelfile")
+    ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama Modelfile")
+    ap.add_argument("--num-parallel", type=int, default=2, help="OLLAMA_NUM_PARALLEL (default 2)")
+    ap.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization")
+    ap.add_argument("--tool-call-parser", default="", help="vLLM --tool-call-parser (e.g. hermes, mistral)")
+    ap.add_argument("--quantization", default="", help="vLLM --quantization (e.g. awq, fp8)")
+    ap.add_argument("--api-key", default=os.environ.get("LLM_API_KEY", ""), help="API key for Bearer / X-API-Key auth")
+    ap.add_argument("--hf-token", default=os.environ.get("HF_TOKEN", ""), help="Optional Hugging Face read token")
+    ap.add_argument("--cf-tunnel-token", default=os.environ.get("CF_TUNNEL_TOKEN", ""), help="Optional Cloudflare Named Tunnel token")
+    ap.add_argument("--drive-cache", action="store_true", help="Mount Google Drive to cache weights/binaries")
+
+    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4, H100")
+    ap.add_argument("--min-vram-gb", type=float, default=0.0)
+    ap.add_argument("--min-cc", type=float, default=8.0)
+    ap.add_argument("--min-disk-gb", type=float, default=0.0)
+    ap.add_argument("--strict-disk", action="store_true")
+    ap.add_argument("--allow-t4", action="store_true")
+    ap.add_argument("--ready-timeout", type=int, default=900, help="Seconds to wait for vLLM/llama-server startup")
+
+    ap.add_argument("--background", action="store_true", help="Run GPU check synchronously, then deploy in background")
+    ap.add_argument("--worker", action="store_true", help="Internal flag used by --background child process")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+
+    if args.auth_proxy:
+        srv = create_auth_proxy_server(
+            args.listen_host,
+            args.listen_port,
+            "127.0.0.1",
+            args.upstream_port,
+            args.api_key,
+        )
+        print(
+            f"[auth_proxy] Listening on http://{args.listen_host}:{args.listen_port} "
+            f"-> 127.0.0.1:{args.upstream_port} (auth={'on' if args.api_key else 'off'})",
+            flush=True,
+        )
+        srv.serve_forever()
+        return 0
+
+    state = DeployState(Path(args.work_dir))
+    if args.status:
+        return _cmd_status(state)
+
+    if args.config:
+        cfg_data = json.loads(Path(args.config).read_text(encoding="utf-8"))
+        if isinstance(cfg_data, dict):
+            reserved = {"config", "status", "auth_proxy", "background", "worker"}
+            for key, val in cfg_data.items():
+                if key in reserved or not hasattr(args, key) or val is None:
+                    continue
+                setattr(args, key, val)
+
+    _apply_preset_defaults(args)
+    if not args.engine:
+        args.engine = "ollama"
+    if not args.model:
+        ap.error("--model (or --preset) is required")
+    if args.ctx is None:
+        args.ctx = 32768
+    if args.temperature is None:
+        args.temperature = 0.2
+
+    # Always run GPU check FIRST unless we are the already-verified background worker
+    if not args.worker:
+        gpu_res = _run_gpu_guard(args, state)
+        if not gpu_res["ok"]:
+            return 2
+
+    if args.background and not args.worker:
+        if state.deploy_log.is_file():
+            state.deploy_log.unlink()
+        if state.engine_log.is_file():
+            state.engine_log.unlink()
+        worker_argv = [sys.executable, str(Path(__file__).resolve()), "--worker"]
+        for tok in (argv if argv is not None else sys.argv[1:]):
+            if tok != "--background":
+                worker_argv.append(tok)
+        log_fh = state.deploy_log.open("a", encoding="utf-8")
+        proc = subprocess.Popen(
+            worker_argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        state.save(
+            status="running",
+            stage="worker_spawned",
+            worker_pid=proc.pid,
+            engine=args.engine,
+            model=args.model,
+            num_ctx=args.ctx,
+            temperature=args.temperature,
+            auth_enabled=bool(args.api_key),
+            api_key_preview=mask_secret(args.api_key),
+        )
+        print(f"LLM_WORKER_STARTED pid={proc.pid}", flush=True)
+        return 0
+
+    return _run_deploy_worker(args, state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

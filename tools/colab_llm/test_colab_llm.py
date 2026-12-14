@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""Unit tests for tools/colab_llm (GPU guard, presets, Ollama streaming auth proxy, CLI safety)."""
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import sys
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+DIR = Path(__file__).resolve().parent
+if str(DIR) not in sys.path:
+    sys.path.insert(0, str(DIR))
+
+import check_gpu  # noqa: E402
+import colab_llm  # noqa: E402
+import presets  # noqa: E402
+import remote_deploy  # noqa: E402
+
+
+class GpuGuardTests(unittest.TestCase):
+    def _make_probe(self, smi_line: str, free_disk_gib: float = 120.0) -> dict:
+        gpus = check_gpu.parse_nvidia_smi_output(smi_line)
+        return {
+            "gpus": gpus,
+            "gpu": gpus[0] if gpus else None,
+            "probe_error": "",
+            "system": {"disk_path": "/content", "free_disk_gib": free_disk_gib, "ram_gib": 53.0},
+        }
+
+    def test_rejects_silent_t4_downgrade(self) -> None:
+        probe = self._make_probe("Tesla T4, 15360, 7.5, 550.54.15")
+        res = check_gpu.evaluate_gpu(probe, expect_gpu="L4")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "t4_downgrade")
+        self.assertEqual(res["gpu"]["tier"], "T4")
+
+        # Even without --expect-gpu, T4 is rejected by default
+        res_default = check_gpu.evaluate_gpu(probe)
+        self.assertFalse(res_default["ok"])
+        self.assertEqual(res_default["code"], "t4_downgrade")
+
+    def test_accepts_l4_a100_g4_blackwell_and_h100(self) -> None:
+        cases = [
+            ("NVIDIA L4, 23034, 8.9, 580.12.01", "L4"),
+            ("NVIDIA A100-SXM4-40GB, 40960, 8.0, 580.12.01", "A100"),
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12.0, 580.12.01", "G4"),
+            ("NVIDIA H100 80GB HBM3, 81559, 9.0, 580.12.01", "H100"),
+        ]
+        for line, expected in cases:
+            with self.subTest(expected=expected):
+                res = check_gpu.evaluate_gpu(self._make_probe(line), expect_gpu=expected)
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["gpu"]["tier"], expected)
+
+    def test_rejects_tier_mismatch_both_directions(self) -> None:
+        # Asked for G4, got L4 -> OOM risk
+        res_down = check_gpu.evaluate_gpu(
+            self._make_probe("NVIDIA L4, 23034, 8.9, 580.12.01"), expect_gpu="G4"
+        )
+        self.assertFalse(res_down["ok"])
+        self.assertEqual(res_down["code"], "gpu_tier_mismatch")
+
+        # Asked for L4, got A100 -> unexpected 3x-5x billing risk
+        res_up = check_gpu.evaluate_gpu(
+            self._make_probe("NVIDIA A100-SXM4-40GB, 40960, 8.0, 580.12.01"), expect_gpu="L4"
+        )
+        self.assertFalse(res_up["ok"])
+        self.assertEqual(res_up["code"], "gpu_tier_mismatch")
+
+    def test_rejects_no_gpu_and_handles_disk_threshold(self) -> None:
+        empty = {
+            "gpus": [],
+            "gpu": None,
+            "probe_error": "nvidia-smi not found",
+            "system": {"disk_path": "/content", "free_disk_gib": 80.0, "ram_gib": 12.7},
+        }
+        res_no = check_gpu.evaluate_gpu(empty, expect_gpu="L4")
+        self.assertFalse(res_no["ok"])
+        self.assertEqual(res_no["code"], "no_gpu")
+
+        # Low disk warns by default, fails only under strict_disk=True
+        probe_low_disk = self._make_probe("NVIDIA L4, 23034, 8.9, 580.12.01", free_disk_gib=12.0)
+        res_warn = check_gpu.evaluate_gpu(probe_low_disk, expect_gpu="L4", min_disk_gb=30.0)
+        self.assertTrue(res_warn["ok"])
+        self.assertEqual(len(res_warn["warnings"]), 1)
+
+        res_strict = check_gpu.evaluate_gpu(
+            probe_low_disk, expect_gpu="L4", min_disk_gb=30.0, strict_disk=True
+        )
+        self.assertFalse(res_strict["ok"])
+        self.assertEqual(res_strict["code"], "insufficient_disk")
+
+
+class PresetAndSpecTests(unittest.TestCase):
+    def test_all_presets_are_valid(self) -> None:
+        self.assertGreaterEqual(len(presets.PRESETS), 15)
+        for name, cfg in presets.PRESETS.items():
+            with self.subTest(preset=name):
+                self.assertIn(cfg["scenario"], presets.ALLOWED_SCENARIOS)
+                self.assertIn(cfg["gpu"], presets.ALLOWED_GPUS)
+                self.assertIn(cfg["engine"], presets.ALLOWED_ENGINES)
+                self.assertTrue(cfg["model"])
+                self.assertGreaterEqual(int(cfg["num_ctx"]), 8192)
+                self.assertGreaterEqual(float(cfg["min_vram_gb"]), 20.0)
+
+    def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
+        parser = colab_llm.build_parser()
+        args = parser.parse_args(["start", "--preset", "code-l4", "--ctx", "65536", "--temperature", "0.1"])
+        spec = colab_llm.resolve_deploy_spec(args)
+        self.assertEqual(spec["gpu"], "L4")
+        self.assertEqual(spec["engine"], "ollama")
+        self.assertEqual(spec["num_ctx"], 65536)
+        self.assertAlmostEqual(spec["temperature"], 0.1)
+
+        bad_gpu_args = parser.parse_args(["start", "--preset", "code-l4", "--gpu", "T4"])
+        with self.assertRaises(ValueError):
+            colab_llm.resolve_deploy_spec(bad_gpu_args)
+
+
+class AuthProxyTests(unittest.TestCase):
+    def test_ollama_auth_proxy_enforces_key_and_streams_sse(self) -> None:
+        class _MockOllama(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                payload = json.dumps({"object": "list", "data": [{"id": "code-llm"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                req_data = json.loads(self.rfile.read(n).decode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in (
+                    f"data: {{\"model\":\"{req_data['model']}\",\"delta\":\"hel\"}}\n\n",
+                    "data: {\"delta\":\"lo\"}\n\n",
+                    "data: [DONE]\n\n",
+                ):
+                    b = part.encode("utf-8")
+                    self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockOllama)
+        up_port = upstream.server_address[1]
+        up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        up_thread.start()
+
+        proxy = remote_deploy.create_auth_proxy_server(
+            "127.0.0.1", 0, "127.0.0.1", up_port, "sk-test-secret"
+        )
+        proxy_port = proxy.server_address[1]
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+
+        try:
+            # 1. Missing key -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request("GET", "/v1/models")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 401)
+            err = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(err["error"]["code"], "invalid_api_key")
+            conn.close()
+
+            # 2. CORS OPTIONS -> 204 without auth
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request("OPTIONS", "/v1/chat/completions")
+            r = conn.getresponse()
+            self.assertEqual(r.status, 204)
+            r.read()
+            conn.close()
+
+            # 3. Valid Bearer token -> 200 JSON
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request("GET", "/v1/models", headers={"Authorization": "Bearer sk-test-secret"})
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            body = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(body["data"][0]["id"], "code-llm")
+            conn.close()
+
+            # 4. Valid X-API-Key -> 200 chunked SSE stream preserved
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"model": "code-llm", "stream": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-API-Key": "sk-test-secret"},
+            )
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            streamed = r.read().decode("utf-8")
+            self.assertIn('"model":"code-llm"', streamed)
+            self.assertIn("data: [DONE]", streamed)
+            conn.close()
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
+
+class CliSafetyFlowTests(unittest.TestCase):
+    def test_start_immediately_stops_session_on_t4_downgrade(self) -> None:
+        calls: list[tuple] = []
+
+        def _fake_run_colab(*args, **kwargs):
+            calls.append(args)
+            return "ok"
+
+        t4_fail = {
+            "ok": False,
+            "code": "t4_downgrade",
+            "reasons": ["检测到被静默降级为 Tesla T4"],
+            "warnings": [],
+            "gpu": {"name": "Tesla T4", "tier": "T4", "vram_gib": 15.0, "compute_cap": 7.5},
+            "system": {"free_disk_gib": 80.0},
+        }
+
+        with (
+            mock.patch.object(colab_llm, "colab_token_exists", return_value=True),
+            mock.patch.object(colab_llm, "query_usage", return_value=(100.0, "100 compute units")),
+            mock.patch.object(colab_llm, "list_active_sessions", return_value=([], "")),
+            mock.patch.object(colab_llm, "run_colab", side_effect=_fake_run_colab),
+            mock.patch.object(colab_llm, "verify_remote_gpu", return_value=(t4_fail, "")) as mock_verify,
+        ):
+            rc = colab_llm.main(["start", "--preset", "code-l4", "-s", "llm-test-t4"])
+
+        self.assertEqual(rc, 2)
+        mock_verify.assert_called_once()
+        # Must open session with L4 and immediately stop it without ever uploading remote_deploy.py
+        self.assertIn(("new", "-s", "llm-test-t4", "--gpu", "L4"), calls)
+        self.assertIn(("stop", "-s", "llm-test-t4"), calls)
+        uploaded_files = [str(c) for c in calls if c and c[0] == "upload"]
+        self.assertEqual(uploaded_files, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

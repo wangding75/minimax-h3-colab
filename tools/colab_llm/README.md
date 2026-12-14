@@ -1,0 +1,71 @@
+# Google Colab 多场景 LLM 部署脚本（强制先验卡）
+
+覆盖 **逆向分析（`re`）**、**Code 开发（`code`）**、**中文写作与漫剧剧本（`writing`）** 三大场景，支持 **Ollama / vLLM / llama.cpp** 三引擎，面向本机已登录的 `google-colab-cli 0.7.4` 打造。
+
+## 核心安全设计
+
+1. **强制前置验卡（先查卡再装机）**：
+   - 开机后第一步立刻运行 `check_gpu.py`，在安装任何依赖或拉取模型前校验真实显卡型号、显存与 Compute Capability。
+   - **拦截静默降级 `T4`（15 GB / CC 7.5）**、**拦截卡型不符**（如要 `G4` 却分到 `L4`，或要 `L4` 却意外开了更贵的 `A100`）。
+   - 验卡不通过默认**立即执行 `colab stop` 止损**（可加 `--retry-downgrade 2` 自动重抽）。
+2. **全引擎默认 Bearer / X-API-Key 鉴权**：
+   - `vLLM` 与 `llama-server` 启用原生 `--api-key`；
+   - `Ollama` 自动前置一层零依赖流式鉴权反代（`11435 -> 11434`），避免 `trycloudflare.com` 裸奔。
+3. **短轮询防断连 + 可选自动停机看门狗**：
+   - 模型拉取与加载在远端后台运行，本机每 10 秒短轮询状态，不会因 `colab exec` 长连接断线而中断。
+   - 支持 `--auto-stop-minutes 120` 防止忘关烧算力；`stop` 后自动跑 `colab usage` 核对费率归零。
+
+## 文件清单
+
+| 文件 | 作用 |
+|---|---|
+| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4` / `H100`）与三大方向 19 套常用预设 |
+| `check_gpu.py` | 独立零依赖验卡脚本（可直接传上 Colab 或在 Notebook Cell 1 运行） |
+| `remote_deploy.py` | 远端三引擎（Ollama + 鉴权反代 / vLLM / llama.cpp）与 cloudflared 部署脚本 |
+| `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
+| `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设解析） |
+
+## 常用命令（Windows PowerShell）
+
+```powershell
+# 1. 查看全部推荐预设（可按 --scenario re|code|writing 或 --gpu L4|A100|G4 过滤）
+python tools/colab_llm/colab_llm.py presets
+python tools/colab_llm/colab_llm.py presets --scenario re
+
+# 2. 检查本机 colab-cli、登录态、算力余额与残留会话
+python tools/colab_llm/colab_llm.py check
+
+# 3. 单独对已有会话验卡（若被静默降级为 T4 立即停机）
+python tools/colab_llm/colab_llm.py check-gpu -s llm-dev --expect-gpu L4 --stop-on-fail
+
+# 4. 一键开卡 -> 先验卡 -> 部署 -> 打印 OpenAI Base URL & API Key
+#   - Code 开发 (L4 + Qwen3-Coder 30B MoE, 32K)
+python tools/colab_llm/colab_llm.py start --preset code-l4 --retry-downgrade 1
+
+#   - 逆向旗舰 (G4 96GB + gpt-oss:120b, 64K, 2 小时自动停机兜底)
+python tools/colab_llm/colab_llm.py start --preset re-g4 --auto-stop-minutes 120
+
+#   - 漫剧写作 (A100 + Qwen3:32b, 32K, 挂载 Drive 缓存)
+python tools/colab_llm/colab_llm.py start --preset writing-a100 --drive-cache
+
+#   - 自定义 vLLM / llama.cpp 模型或使用固定 Cloudflare Named Tunnel Token
+python tools/colab_llm/colab_llm.py start --preset code-a100-vllm --cf-tunnel-token "<token>"
+
+# 5. 查看状态 / 日志
+python tools/colab_llm/colab_llm.py status -s <session>
+python tools/colab_llm/colab_llm.py logs -s <session> --which engine
+
+# 6. 用完立即停表并核对算力归零！
+python tools/colab_llm/colab_llm.py stop -s <session>
+# 或停止所有 llm-* 会话：
+python tools/colab_llm/colab_llm.py stop --all-llm
+```
+
+## 在 Colab 网页 Notebook 中直接复用
+
+也可直接将 `check_gpu.py` 和 `remote_deploy.py` 放到 Colab 单元格里运行：
+
+```bash
+python check_gpu.py --expect-gpu L4 --min-disk-gb 25
+python remote_deploy.py --preset code-l4 --api-key "sk-colab-your-key"
+```
