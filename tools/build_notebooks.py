@@ -4,6 +4,7 @@
   H3_Digital_Human.ipynb   數字人：基礎＋工作流＋上傳照片／貼提示詞／生成
   H3_Toybox.ipynb          Toybox 網頁前端
   Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 6 套合併精簡預設＋強制驗卡＋鑑權隧道）
+  MiniMax_H3_Ultra_Web.ipynb  A100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖＋Basic 全部整合功能
 筆記本是產物，要改請改這支再重新產生。"""
 import json, io, os
 
@@ -1486,15 +1487,949 @@ for fname in ('deploy.log', 'engine.log', 'tunnel.log'):
         print('\\n'.join(p.read_text(encoding='utf-8', errors='replace').splitlines()[-int(LOG_LINES):])[-3000:])
 """)
 
+# ---------------------------------------------------------------- MiniMax-H3 Ultra Web（A100 80GB 全 BF16 影片＋生圖＋Basic 整合版）
+HEAD_ULTRA_WEB = md("""# MiniMax-H3 Ultra Web｜A100 80GB 全 BF16 视频＋生图满血版（Colab）
+
+在 Google Colab **A100 80GB + High-RAM** 上运行原生 **ComfyUI（v0.48.0 固定版本）**、**MiniMax-H3 官方高精度视频权重（BF16 主模型 + INT8 文本编码器 + FP16 Video VAE + 8 步 Turbo LoRA）** 与 **方案 A：PrunaAI P-H3-Image 全 BF16 生图/多图编辑套件**，并完整移植 `H3_Basic_ComfyUI` 的实用能力：同端口 **OpenAI 兼容生图 API**、**`H3_API_KEY` 全站公网鉴权**、**Google Drive 产物直存与模型缓存**、**Colab 代理工作流 404 修复**、**Cloudflare Tunnel（Named / Quick + 本机固定反代）** 与 **60 秒实时状态监控**。
+
+> 硬件门槛：单 GPU、至少 **70 GiB 显存**、Compute Capability ≥ 8、NVIDIA 驱动 ≥ 580（CUDA 13）。首次准备视频＋方案 A 全 BF16 生图共约 **85.5 GiB** 权重（建议 `/content` 至少 **106 GiB** 可用空间；小显存 L4 请改用 `H3_Basic_ComfyUI.ipynb`）。
+
+| 步骤 | 做什么 | 备注 |
+|---|---|---|
+| ① 验卡＋安装 | 选显存策略（`balanced`/`high_vram`）与生图开关，验 GPU/驱动/磁盘，装固定版 ComfyUI、CUDA 13 PyTorch、ListHelper、ComfyUI-Manager、Colab 工作流路由修复、OpenAI 生图 API 与全站鉴权扩展 | 不符要求直接停下，不浪费时间 |
+| ② 下载权重 | 下载固定版本 HF 权重并逐字节校验：官方视频组 ~70.0 GiB ＋ 方案 A 全 BF16 生图组 ~15.5 GiB（共 ~85.5 GiB；可选 18 GiB BF16 Prompt Upsampler） | 支持可选 Google Drive 模型缓存复用 |
+| ③ 生成工作流 | 自动绑定本地全 BF16 权重，生成 4 套官方工作流：`UltraWeb-T2V`、`UltraWeb-I2V`、`UltraWeb-T2I-BF16`、`UltraWeb-Edit-BF16` | 自动出现在 ComfyUI 左侧 Workflows |
+| ④ 启动服务 | 后台启动 ComfyUI（`--enable-cors-header` + 响应压缩），挂载 Google Drive 产物输出目录、`H3_API_KEY` 全站鉴权、OpenAI 生图 API（全 BF16 权重） | 等待 H3 视频＋生图原生节点均就绪 |
+| ⑤ 打开界面 | Colab 内置代理全屏打开 ComfyUI（推荐：同 Google 账号免密码、已修复 `%2F` 工作流 404） | 网址不外流 |
+| ⑤-b 公网隧道 | 启动 Cloudflare Tunnel（`auto` / 严格 `named` 固定域名 / `quick` 临时网址），打印本机反代热切换命令并写入 `current_url.txt` | 供 DramaClaw / 外部浏览器接入 |
+| ⑥ 定时监控 | 可选每 60 秒原地刷新 GPU、队列、OpenAI 生图 API 健康状态与 ComfyUI 关键日志 | 维持 Kernel 活跃，停止不影响后台服务 |
+| ⑦ 诊断 / 停服 | 查看 GPU 与日志尾部；勾选 `STOP_SERVICES` 可一键优雅关闭后台 ComfyUI 与隧道进程组 | 彻底停表需在 Colab 菜单断开并删除运行时 |
+
+**推荐 DramaClaw 固定地址接入（零域名、零服务器）**：
+1. 本机启动固定反代：`python tools/local_proxy.py serve --api-key "<你的H3_API_KEY>"`
+2. DramaClaw 中 **Advanced Custom（生图）** 与 **ComfyUI（视频）** 两个渠道的 Base URL 固定填 `http://host.docker.internal:8189`；
+3. 每次跑完 ⑤-b 后执行一行热切换：`python tools/local_proxy.py set https://新网址.trycloudflare.com`（若使用 Cloudflare Named Tunnel 固定域名，则在左侧 Secrets 配置 `CF_TUNNEL_TOKEN` 并在 ⑤-b 选择 `named` 或 `auto`）。
+
+**Colab Secrets 建议（左侧栏 🔑 并开启笔记本访问权限）**：
+- `HF_TOKEN`（只读，强烈建议）：下载 85+ GiB 权重免受 Hugging Face 匿名限速
+- `H3_API_KEY`（强烈建议）：全站公网认证码，开启后外网访问 ComfyUI 与 `/v1/images/*` 均需 `Authorization: Bearer` 或 `X-API-Key`
+- `CF_TUNNEL_TOKEN`（选用）：Cloudflare Named Tunnel Token（通过环境变量传入，不暴露在进程命令行）
+
+- **显存策略**：默认 `balanced`（`--reserve-vram 3`）允许 ComfyUI 在视频/生图模型间动态卸载，最稳；`high_vram` 会尽量把模型留在显存以减少重载，但高分辨率/长视频 OOM 风险更高，首跑请用默认档。
+- **方案 A 生图权重**：直接复用官方 `minimax_h3_fl2va_pruned_bf16.safetensors` 主模型，额外仅需 3 个 BF16 文件（LoRA 1.82 GiB + Text Encoder 8.51 GiB + Image VAE 5.18 GiB）。
+
+最新版：<https://github.com/wangding75/minimax-h3-colab>""")
+
+C1_ULTRA_WEB = code("#@title ① 选显存策略与生图开关 → 验卡、查磁盘、装固定版 ComfyUI 与 Basic 扩展\nFIX_SRC = " + repr(fix_src) + "\nIMAGE_API_SRC = " + repr(image_api_src) + """
+VRAM_PROFILE = "balanced"  # @param ["balanced", "high_vram"]
+#@markdown 🖼 **方案 A：全 BF16 满血生图（推荐配 A100，+15.5 GiB）**：复用官方 BF16 主模型，挂 `PrunaAI/P-H3-Image-Comfy` 全 BF16 LoRA + Text Encoder + VAE，同时启用网页生图工作流与同端口 OpenAI 生图/多图编辑 API。
+INSTALL_IMAGE = True  # @param {type:"boolean"}
+#@markdown ✨ **可选：BF16 Prompt Upsampler（+18.0 GiB）**：勾选后生图工作流默认启用自动扩写短提示词；不勾选则直接将提示词发给生图模型（省 18 GiB 空间）。
+INSTALL_IMAGE_UPSAMPLER = False  # @param {type:"boolean"}
+#@markdown 🧩 **预装 ComfyUI-ListHelper 与 ComfyUI-Manager**（移植自 Basic，方便在网页里管理节点和模型）。
+INSTALL_LIST_HELPER = True  # @param {type:"boolean"}
+ENABLE_MANAGER = True  # @param {type:"boolean"}
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+ROOT = Path('/content')
+UI = ROOT / 'ComfyUI-H3-Ultra-Web'
+MODELS = UI / 'models'
+WORKFLOW_DIR = UI / 'user' / 'default' / 'workflows'
+PORT = 8188
+BASE = f'http://127.0.0.1:{PORT}'
+GIB = 1024**3
+LOG = ROOT / 'h3-ultra-web.log'
+TUNNEL_LOG = ROOT / 'h3-ultra-web-cloudflared.log'
+
+COMFY_REV = 'e9046258e6b3b08f4b22e7b1cd6c99dca31b6d69'  # ComfyUI v0.48.0 (native H3 video + PH3ImageConditioning)
+MODEL_REPO = 'Comfy-Org/MiniMax-H3'
+MODEL_REV = '4b53a35191437de05370da548e59aeabe2a5a09a'
+TEMPLATE_REV = '9c8a4c6118b70478780197f17be9685503c6d5c5'
+PH3_REPO = 'PrunaAI/P-H3-Image-Comfy'
+PH3_REV = '177745a635feb2f0adf3db3693297cb63fea3dda'
+
+# 精确字节数来自固定 HF revision
+VIDEO_WEIGHTS = {
+    'diffusion_models/minimax_h3_fl2va_pruned_bf16.safetensors': (MODEL_REPO, MODEL_REV, 40225724176),
+    'text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors': (MODEL_REPO, MODEL_REV, 27141342152),
+    'vae/minimax_h3_video_vae_fp16.safetensors': (MODEL_REPO, MODEL_REV, 5207808496),
+    'vae/minimax_h3_audio_vae_fp32.safetensors': (MODEL_REPO, MODEL_REV, 605254808),
+    'loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors': (MODEL_REPO, MODEL_REV, 1956193000),
+}
+IMAGE_WEIGHTS = {
+    'loras/p-h3-image_lora_bf16.safetensors': (PH3_REPO, PH3_REV, 1956195360),
+    'text_encoders/p-h3-image_text_encoder_bf16.safetensors': (PH3_REPO, PH3_REV, 9138027824),
+    'vae/p-h3-image_vae_bf16.safetensors': (PH3_REPO, PH3_REV, 5559036680),
+}
+IMAGE_UPSAMPLER_WEIGHTS = {
+    'text_encoders/p-h3-image_prompt_upsampler_bf16.safetensors': (PH3_REPO, PH3_REV, 19306305552),
+}
+
+
+def selected_weights(include_image=None, include_upsampler=None):
+    inc_img = INSTALL_IMAGE if include_image is None else bool(include_image)
+    inc_up = INSTALL_IMAGE_UPSAMPLER if include_upsampler is None else bool(include_upsampler)
+    weights = dict(VIDEO_WEIGHTS)
+    if inc_img:
+        weights.update(IMAGE_WEIGHTS)
+        if inc_up:
+            weights.update(IMAGE_UPSAMPLER_WEIGHTS)
+    return weights
+
+
+def profile_args(profile):
+    if profile not in ('balanced', 'high_vram'):
+        raise ValueError(f'未知显存策略: {profile}')
+    return ['--reserve-vram', '3'] + (['--highvram'] if profile == 'high_vram' else [])
+
+
+def check_gpu(gpu_line):
+    name, vram, capability, driver = (part.strip() for part in gpu_line.rsplit(',', 3))
+    if int(vram) < 70 * 1024 or int(capability.split('.')[0]) < 8:
+        raise RuntimeError(
+            f'{name} 不满足 Ultra Web 要求：需至少 70 GiB 显存的 Ampere 或更新 GPU（推荐 A100 80GB）。小显存请使用 H3_Basic_ComfyUI.ipynb。'
+        )
+    if int(driver.split('.')[0]) < 580:
+        raise RuntimeError(
+            f'驱动版本 {driver} 不支持 CUDA 13（需要 580 以上，供 Qwen3-VL INT8 ConvRot 文本编码器使用），未安装任何文件。请换一台运行时再试。'
+        )
+    return name, int(vram), capability, driver
+
+
+def check_port():
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        if sock.connect_ex(('127.0.0.1', PORT)) == 0:
+            raise RuntimeError(f'{PORT} 端口已占用；请先停止旧服务（不会终止未知进程）。')
+
+
+def complete_weight(name, size):
+    path = MODELS / name
+    return path.is_file() and not path.is_symlink() and path.stat().st_size == size
+
+
+def stop_process(process):
+    if process is None or process.poll() is not None:
+        return
+    try:
+        if hasattr(os, 'killpg'):
+            os.killpg(process.pid, signal.SIGTERM)
+        else:
+            process.terminate()
+    except ProcessLookupError:
+        return
+    except OSError:
+        process.terminate()
+    try:
+        process.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        try:
+            if hasattr(os, 'killpg'):
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            pass
+        except OSError:
+            process.kill()
+        process.wait()
+
+
+def local_get_json(url, timeout=5):
+    api_key = (
+        str(globals().get('effective_key') or '').strip()
+        or os.environ.get('H3_API_KEY', '').strip()
+        or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+    )
+    headers = {'Authorization': f'Bearer {api_key}', 'X-API-Key': api_key} if api_key else {}
+    req = Request(url, headers=headers)
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+
+def run(*args, cwd=None):
+    subprocess.run(args, cwd=cwd, check=True)
+
+
+profile_args(VRAM_PROFILE)
+if 'server' not in globals() or server is None or server.poll() is not None:
+    check_port()
+try:
+    gpu_lines = [
+        line.strip()
+        for line in subprocess.check_output(
+            ['nvidia-smi', '--query-gpu=name,memory.total,compute_cap,driver_version', '--format=csv,noheader,nounits'],
+            text=True, timeout=10,
+        ).splitlines()
+        if line.strip()
+    ]
+except (OSError, subprocess.SubprocessError) as error:
+    raise RuntimeError('未检测到 GPU。请在 Colab 选择 A100 80GB 运行时。') from error
+if len(gpu_lines) != 1:
+    raise RuntimeError('该 notebook 只支持单 GPU 运行时。')
+gpu_name, gpu_mib, gpu_cap, gpu_drv = check_gpu(gpu_lines[0])
+
+weights_plan = selected_weights(INSTALL_IMAGE, INSTALL_IMAGE_UPSAMPLER)
+total_bytes = sum(size for _, _, size in weights_plan.values())
+missing_bytes = sum(size for name, (_, _, size) in weights_plan.items() if not complete_weight(name, size))
+free_bytes = shutil.disk_usage(ROOT).free
+if free_bytes < missing_bytes + 20 * GIB:
+    raise RuntimeError(
+        f'/content 空间不足：剩余 {free_bytes/GIB:.1f} GiB，需要约 {(missing_bytes + 20*GIB)/GIB:.1f} GiB'
+        f'（待下载 {missing_bytes/GIB:.1f} GiB + 20 GiB 缓冲）。'
+    )
+print(f'✅ GPU 验卡通过：{gpu_name} · {gpu_mib/1024:.1f} GiB VRAM · CC {gpu_cap} · 驱动 {gpu_drv}')
+print(f'📦 策略：{VRAM_PROFILE} · 生图全 BF16={INSTALL_IMAGE} · Upsampler={INSTALL_IMAGE_UPSAMPLER}')
+print(f'💾 /content 可用 {free_bytes/GIB:.1f} GiB · 计划权重 {total_bytes/GIB:.1f} GiB（待下载 {missing_bytes/GIB:.1f} GiB）')
+
+# 读取 Colab Secrets（HF_TOKEN / H3_API_KEY / H3_IMAGE_API_KEY / CF_TUNNEL_TOKEN）
+try:
+    from google.colab import userdata
+    for _secret_name in ('HF_TOKEN', 'H3_API_KEY', 'H3_IMAGE_API_KEY', 'CF_TUNNEL_TOKEN'):
+        try:
+            _val = (userdata.get(_secret_name) or '').strip()
+            if _val:
+                os.environ[_secret_name] = _val
+                print(f'🔑 已从 Colab Secrets 读到 {_secret_name}')
+        except Exception:
+            pass
+except Exception:
+    pass
+if not os.environ.get('HF_TOKEN'):
+    print('⚠️ 未设置 HF_TOKEN，将使用匿名下载（85 GiB 模型高峰期可能限速，建议在左侧 🔑 添加只读 HF_TOKEN）')
+
+# 安装固定版本原生 ComfyUI
+UI.mkdir(exist_ok=True)
+if not (UI / '.git').is_dir():
+    run('git', 'init', '-q', cwd=UI)
+head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=UI, text=True, capture_output=True).stdout.strip()
+if head != COMFY_REV:
+    run('git', 'fetch', '--depth', '1', 'https://github.com/Comfy-Org/ComfyUI.git', COMFY_REV, cwd=UI)
+    run('git', 'checkout', '--detach', COMFY_REV, cwd=UI)
+
+# 确保 PyTorch 为 CUDA 13（Qwen3-VL INT8 ConvRot 权重需要）
+try:
+    import torch as _torch
+    _cuda_ver = _torch.version.cuda or ''
+except Exception:
+    _cuda_ver = ''
+if not _cuda_ver.startswith('13'):
+    print(f'⚙️ 当前 PyTorch CUDA={_cuda_ver or "unknown"}，正在安装 CUDA 13 版 PyTorch（cu130）…', flush=True)
+    run(sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q',
+        'torch', 'torchvision', 'torchaudio', '--index-url', 'https://download.pytorch.org/whl/cu130')
+
+os.environ['HF_HOME'] = str(ROOT / 'h3-ultra-web-hf')
+os.environ['TORCH_HOME'] = str(ROOT / 'h3-ultra-web-torch')
+# 关闭 Xet 分块大缓存，避免在 /content 多占一份 85 GiB 空间
+os.environ['HF_XET_CHUNK_CACHE_SIZE_BYTES'] = '0'
+os.environ['HF_XET_HIGH_PERFORMANCE'] = '1'
+run(sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q',
+    '-r', str(UI / 'requirements.txt'), 'huggingface_hub', 'hf_xet')
+
+if INSTALL_LIST_HELPER:
+    lh = UI / 'custom_nodes' / 'ComfyUI-ListHelper'
+    if not lh.exists():
+        run('git', 'clone', '--depth', '1', 'https://github.com/dseditor/ComfyUI-ListHelper.git', str(lh))
+    run(sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q', '-r', str(lh / 'requirements.txt'))
+
+# Colab 内置代理（⑤）会把 %2F 解码成 /，导致工作流 404 → 安装补路由小节点
+fix_dir = UI / 'custom_nodes' / 'colab_userdata_slash_fix'
+fix_dir.mkdir(parents=True, exist_ok=True)
+(fix_dir / '__init__.py').write_text(FIX_SRC, encoding='utf-8')
+
+# 移植自 Basic：同端口 OpenAI 生图/多图编辑 API + 全站认证码中间件
+img_api_dir = UI / 'custom_nodes' / 'h3_openai_image_api'
+img_api_dir.mkdir(parents=True, exist_ok=True)
+(img_api_dir / '__init__.py').write_text(IMAGE_API_SRC, encoding='utf-8')
+print('✅ 已安装 Colab 工作流路由修复 + 同端口 OpenAI 生图 API 与全站认证扩展')
+
+if ENABLE_MANAGER and (UI / 'manager_requirements.txt').exists():
+    run(sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '-q', '-r', str(UI / 'manager_requirements.txt'))
+
+out = subprocess.run(
+    [sys.executable, '-c', 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())'],
+    capture_output=True, text=True,
+)
+print('✅ ComfyUI 将使用的 PyTorch：', out.stdout.strip(), out.stderr[-300:])
+""")
+
+C2_ULTRA_WEB = code("""#@title ② 下载固定版本权重（视频 BF16 ~70 GiB ＋ 方案 A 全 BF16 生图 ~15.5 GiB）
+#@markdown 默认直接从 Hugging Face 高速下载（已自动读取 `HF_TOKEN`）。仅在 HF 撞到流量上限时才勾选 `USE_DRIVE_CACHE`（从「我的云端硬盘/H3_models」复用或备份，速度较慢）。
+USE_DRIVE_CACHE = False  # @param {type:"boolean"}
+
+CACHE = None
+if USE_DRIVE_CACHE:
+    from google.colab import drive
+    drive.mount('/content/drive')
+    CACHE = Path('/content/drive/MyDrive/H3_models')
+    CACHE.mkdir(parents=True, exist_ok=True)
+
+
+def copy_atomic(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + '.part')
+    try:
+        shutil.copy2(str(src), str(tmp))
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+# 独立 Python 子进程执行下载，避免受当前 notebook 已导入的旧版 huggingface_hub 影响
+download_code = '''
+import sys
+from huggingface_hub import hf_hub_download
+repo, rev, filename, local_dir = sys.argv[1:]
+hf_hub_download(repo_id=repo, revision=rev, filename=filename, local_dir=local_dir)
+'''
+
+weights = selected_weights(INSTALL_IMAGE, INSTALL_IMAGE_UPSAMPLER)
+for rel_path, (repo, rev, size) in weights.items():
+    target = MODELS / rel_path
+    cached = (CACHE / Path(rel_path).name) if CACHE is not None else None
+    if complete_weight(rel_path, size):
+        print(f'✅ 已就绪（跳过）: {rel_path} ({size/GIB:.2f} GiB)', flush=True)
+    elif cached is not None and cached.is_file() and cached.stat().st_size == size:
+        print(f'📂 从 Google Drive 复用: {cached.name} ({size/GIB:.2f} GiB)', flush=True)
+        copy_atomic(cached, target)
+    else:
+        print(f'⬇️ 下载 {Path(rel_path).name} ({size/GIB:.2f} GiB) <- {repo}@{rev[:7]}', flush=True)
+        run(sys.executable, '-c', download_code, repo, rev, rel_path, str(MODELS))
+    if not complete_weight(rel_path, size):
+        raise RuntimeError(f'下载文件大小不匹配或为符号链接: {rel_path}')
+    if cached is not None and not (cached.is_file() and cached.stat().st_size == size):
+        print(f'💾 缓存一份到 Google Drive: {cached.name}', flush=True)
+        copy_atomic(target, cached)
+
+print(f'✅ 全部 {len(weights)} 个权重校验完成（同一实例重跑自动跳过已就绪文件）。', flush=True)
+try:
+    h = local_get_json(BASE + '/v1/h3-image/health', timeout=3)
+    print('🖼 OpenAI 生图 API 权重状态：', '✅ 已就绪' if h.get('ready') else '尚缺：' + ', '.join(h.get('missing') or []))
+except Exception:
+    pass
+""")
+
+C3_ULTRA_WEB = code("""#@title ③ 准备已绑定本地全 BF16 权重的官方视频（T2V / I2V）与生图（T2I / 多图编辑）工作流
+VIDEO_MODEL_CHANGES = {
+    'minimax_h3_fl2va_pruned_int8_convrot.safetensors': 'minimax_h3_fl2va_pruned_bf16.safetensors',
+    'qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors': 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+    'minimax_h3_video_vae_int8_convrot.safetensors': 'minimax_h3_video_vae_fp16.safetensors',
+}
+
+
+def prepare_video_workflow(template, kind):
+    weights = {Path(path).name: path for path in VIDEO_WEIGHTS}
+
+    def remap(value):
+        if isinstance(value, str):
+            for old, new in VIDEO_MODEL_CHANGES.items():
+                value = value.replace(old, new)
+        elif isinstance(value, list):
+            value = [remap(item) for item in value]
+        elif isinstance(value, dict):
+            value = {key: remap(item) for key, item in value.items()}
+            path = weights.get(value.get('name')) if isinstance(value.get('name'), str) else None
+            if path and 'url' in value and 'directory' in value:
+                value['url'] = f'https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{path}'
+        return value
+
+    graph = remap(template)
+    subgraph, = graph['definitions']['subgraphs']
+    root, = (node for node in graph['nodes'] if node['type'] == subgraph['id'])
+    slots = [item['name'] for item in subgraph['inputs'] if item['type'] != 'IMAGE']
+    widgets = root['widgets_values']
+    named_widgets = root['widgets_values_named']
+    if dict(zip(slots, widgets, strict=True)) != named_widgets:
+        raise RuntimeError('官方视频工作流控件与固定模板不匹配。')
+    if set(widgets[slots.index(key)] for key in
+           ('unet_name', 'clip_name', 'vae_name', 'vae_name_1', 'lora_name')) != set(weights):
+        raise RuntimeError('视频工作流引用了未准备的权重。')
+    defaults = {
+        'value': True,    # turbo_mode
+        'value_2': 8,     # turbo_steps
+        'value_1': 3.0,   # duration
+        'prompt': ('A ceramic cup on a wooden table in morning light. Slow push-in, soft room ambience.'
+                   if kind == 't2v' else
+                   'Keep the uploaded subject and any product packaging unchanged. Gentle camera push-in, soft room ambience.'),
+    }
+    for key, value in defaults.items():
+        widgets[slots.index(key)] = value
+        named_widgets[key] = value
+
+    for node in graph['nodes']:
+        if node['type'] == 'SaveVideo':
+            prefix = f'video/UltraWeb-{kind.upper()}'
+            node['widgets_values'][0] = prefix
+            if 'widgets_values_named' in node:
+                node['widgets_values_named']['filename_prefix'] = prefix
+        if node['type'] == 'MarkdownNote' and node.get('widgets_values') and '## Model Links' in node['widgets_values'][0]:
+            note = '## Ultra Web 视频权重（已由第 2 格下载到 models/）\\n\\n' + '\\n'.join(
+                f'- [{path}](https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{path})'
+                for path in VIDEO_WEIGHTS
+            )
+            node['widgets_values'][0] = note
+            if 'widgets_values_named' in node:
+                node['widgets_values_named']['text'] = note
+    return graph
+
+
+def prepare_image_workflow(template, kind, has_upsampler=False):
+    active_weights = selected_weights(include_image=True, include_upsampler=has_upsampler)
+    active_urls = {
+        Path(path).name: f'https://huggingface.co/{repo}/resolve/{rev}/{path}'
+        for path, (repo, rev, _) in active_weights.items()
+    }
+    replacements = {
+        'minimax_h3_fl2va_bf16.safetensors': 'minimax_h3_fl2va_pruned_bf16.safetensors',
+    }
+    if not has_upsampler:
+        replacements['p-h3-image_prompt_upsampler_bf16.safetensors'] = 'p-h3-image_text_encoder_bf16.safetensors'
+
+    def remap(value):
+        if isinstance(value, str):
+            for old, new in replacements.items():
+                value = value.replace(old, new)
+        elif isinstance(value, list):
+            value = [remap(item) for item in value]
+        elif isinstance(value, dict):
+            value = {key: remap(item) for key, item in value.items()}
+            name = value.get('name')
+            if isinstance(name, str) and name in active_urls and 'url' in value and 'directory' in value:
+                value['url'] = active_urls[name]
+        return value
+
+    graph = remap(template)
+    tag = 'T2I' if kind == 't2i' else 'Edit'
+    seen_models = set()
+    for node in graph['nodes']:
+        ntype = node.get('type')
+        wvals = node.get('widgets_values')
+        if ntype in ('UNETLoader', 'LoraLoaderBypassModelOnly', 'CLIPLoader', 'VAELoader') and isinstance(wvals, list) and wvals:
+            seen_models.add(wvals[0])
+        elif ntype == 'ComfySwitchNode' and not has_upsampler:
+            node['widgets_values'] = [False]
+        elif ntype == 'SaveImage' and isinstance(wvals, list) and wvals:
+            wvals[0] = f'image/UltraWeb-{tag}'
+        elif ntype == 'MarkdownNote' and isinstance(wvals, list) and wvals and isinstance(wvals[0], str):
+            if not has_upsampler:
+                notice = (
+                    '> **Ultra Web 方案 A（全 BF16 生图）**：当前未安装 18 GiB Prompt Upsampler，'
+                    '已默认关闭 **Use prompt upsampler** 直接把 Request 发给生图模型；'
+                    '如需自动扩写短提示词，请在第 1 格勾选 `INSTALL_IMAGE_UPSAMPLER` 后重跑 ①②③。\\n\\n'
+                )
+                wvals[0] = notice + wvals[0]
+
+    expected = {
+        'minimax_h3_fl2va_pruned_bf16.safetensors',
+        'p-h3-image_lora_bf16.safetensors',
+        'p-h3-image_text_encoder_bf16.safetensors',
+        'p-h3-image_vae_bf16.safetensors',
+    }
+    if has_upsampler:
+        expected.add('p-h3-image_prompt_upsampler_bf16.safetensors')
+    if seen_models != expected:
+        raise RuntimeError(f'P-H3-Image 工作流模型引用不匹配: got={sorted(seen_models)}, expected={sorted(expected)}')
+    return graph
+
+
+def write_workflow_atomic(dest, graph):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temp = dest.with_suffix('.tmp')
+    temp.write_text(json.dumps(graph, ensure_ascii=False), encoding='utf-8')
+    temp.replace(dest)
+
+
+WORKFLOW_DIR.mkdir(parents=True, exist_ok=True)
+for kind in ('t2v', 'i2v'):
+    url = f'https://raw.githubusercontent.com/Comfy-Org/workflow_templates/{TEMPLATE_REV}/templates/video_minimax_h3_{kind}.json'
+    with urlopen(url, timeout=30) as response:
+        graph = prepare_video_workflow(json.load(response), kind)
+    dest = WORKFLOW_DIR / f'UltraWeb-{kind.upper()}.json'
+    write_workflow_atomic(dest, graph)
+    print('✅ 视频工作流：', dest)
+
+if INSTALL_IMAGE:
+    up_rel, (_, _, up_size) = next(iter(IMAGE_UPSAMPLER_WEIGHTS.items()))
+    has_up = bool(INSTALL_IMAGE_UPSAMPLER and complete_weight(up_rel, up_size))
+    img_templates = [
+        ('t2i', 'p-image-oss_lora_text_to_image.json', 'UltraWeb-T2I-BF16.json'),
+        ('edit', 'p-image-oss_lora_edit.json', 'UltraWeb-Edit-BF16.json'),
+    ]
+    for kind, src_name, out_name in img_templates:
+        url = f'https://huggingface.co/{PH3_REPO}/resolve/{PH3_REV}/workflows/{src_name}'
+        with urlopen(url, timeout=30) as response:
+            graph = prepare_image_workflow(json.load(response), kind, has_upsampler=has_up)
+        dest = WORKFLOW_DIR / out_name
+        write_workflow_atomic(dest, graph)
+        print(f'✅ 生图工作流（Upsampler={has_up}）：', dest)
+""")
+
+C4_ULTRA_WEB = code("""#@title ④ 后台启动 ComfyUI（含全 BF16 OpenAI 生图 API、全站认证码与 Google Drive 产物转存）
+#@markdown **产物自动转存 Google Drive**：勾选后 ComfyUI 产出的所有视频与图片直接写入「我的云端硬盘/`DRIVE_OUTPUT_DIR`」，Colab 释放实例也不会丢失。
+SAVE_TO_DRIVE = True  # @param {type:"boolean"}
+DRIVE_OUTPUT_DIR = "H3_ultra_output"  # @param {type:"string"}
+#@markdown 🔐 **全站公网认证码（强烈建议设置）**：留空自动沿用 Colab Secret `H3_API_KEY`（或 `H3_IMAGE_API_KEY`）；开启后公网访问 ComfyUI 与 OpenAI 生图 API 均需携带 `Authorization: Bearer` 或 `X-API-Key`（Colab 内置代理 ⑤ 不受影响）。
+API_KEY = ""  # @param {type:"string"}
+#@markdown **公开放行成品 `/view`（使用本机反代 `local_proxy.py` 时保持关闭即可 100% 锁死）**：仅在「开了认证码＋不走本机反代＋外部直接下载成品链接」时勾选。
+ALLOW_PUBLIC_VIEW_OUTPUT = False  # @param {type:"boolean"}
+#@markdown **强制回传 base64（建议 DramaClaw 勾选）**：生图 API 直接返回 `b64_json`；取消则按请求 `response_format` 返回 `url` 或 `b64_json`。
+RETURN_B64 = True  # @param {type:"boolean"}
+
+required_weights = selected_weights(INSTALL_IMAGE, INSTALL_IMAGE_UPSAMPLER)
+missing_files = [name for name, (_, _, size) in required_weights.items() if not complete_weight(name, size)]
+if missing_files:
+    raise RuntimeError('权重不完整，请先运行第 ② 格。缺失：' + ', '.join(missing_files))
+
+expected_wfs = ['UltraWeb-T2V.json', 'UltraWeb-I2V.json'] + (
+    ['UltraWeb-T2I-BF16.json', 'UltraWeb-Edit-BF16.json'] if INSTALL_IMAGE else []
+)
+missing_wfs = [name for name in expected_wfs if not (WORKFLOW_DIR / name).is_file()]
+if missing_wfs:
+    raise RuntimeError('工作流不完整，请先运行第 ③ 格。缺失：' + ', '.join(missing_wfs))
+
+if 'server' in globals() and server is not None and server.poll() is None:
+    print('🔄 关闭旧的 ComfyUI 进程并重新启动…', flush=True)
+    stop_process(server)
+check_port()
+
+if ENABLE_MANAGER:
+    mgr_cfg = UI / 'user' / '__manager' / 'config.ini'
+    mgr_cfg.parent.mkdir(parents=True, exist_ok=True)
+    if not mgr_cfg.exists():
+        mgr_cfg.write_text('[default]\\nsecurity_level = normal-\\n', encoding='utf-8')
+
+# 直接用 --output-directory 指向 Google Drive，不建软链接，避免 ComfyUI 报 outside output folder
+output_root = UI / 'output'
+if SAVE_TO_DRIVE:
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+        rel = (DRIVE_OUTPUT_DIR or 'H3_ultra_output').strip().strip('/') or 'H3_ultra_output'
+        output_root = Path('/content/drive/MyDrive') / rel
+    except Exception as exc:
+        print('⚠️ 未能挂载 Google Drive（', exc, '）：产物将仅保存在 Colab 临时目录', output_root)
+output_root.mkdir(parents=True, exist_ok=True)
+OUTPUT_ROOT = output_root
+
+effective_key = API_KEY.strip() or os.environ.get('H3_API_KEY', '').strip() or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+env = dict(
+    os.environ,
+    H3_COMFY_PORT=str(PORT),
+    # 方案 A：OpenAI 生图 API 自动绑定官方全 BF16 主模型 + 全 BF16 P-H3-Image 套件
+    H3_IMAGE_UNET='minimax_h3_fl2va_pruned_bf16.safetensors',
+    H3_IMAGE_LORA='p-h3-image_lora_bf16.safetensors',
+    H3_IMAGE_CLIP='p-h3-image_text_encoder_bf16.safetensors',
+    H3_IMAGE_VAE='p-h3-image_vae_bf16.safetensors',
+    H3_IMAGE_PREFIX='image/UltraWeb-API',
+    H3_IMAGE_FORCE_B64='1' if RETURN_B64 else '0',
+    H3_ALLOW_PUBLIC_VIEW_OUTPUT='1' if ALLOW_PUBLIC_VIEW_OUTPUT else '0',
+)
+if effective_key:
+    env['H3_API_KEY'] = effective_key
+    env['H3_IMAGE_API_KEY'] = effective_key
+else:
+    env.pop('H3_API_KEY', None)
+    env.pop('H3_IMAGE_API_KEY', None)
+
+cmd = [
+    sys.executable, '-u', 'main.py',
+    '--listen', '127.0.0.1', '--port', str(PORT),
+    '--output-directory', str(output_root),
+    '--enable-cors-header',
+    '--enable-compress-response-body',
+] + (['--enable-manager'] if ENABLE_MANAGER else []) + profile_args(VRAM_PROFILE)
+
+print(f'🚀 后台启动 ComfyUI（{VRAM_PROFILE}）| 日志：{LOG}', flush=True)
+with LOG.open('w') as log_fh:
+    server = subprocess.Popen(
+        cmd, cwd=UI, env=env, stdout=log_fh, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+
+
+def wait_comfy_ready(proc, check_image_node=False):
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            tail = LOG.read_text(encoding='utf-8', errors='replace')[-3000:] if LOG.is_file() else ''
+            print(tail)
+            raise RuntimeError(f'ComfyUI 已退出 ({proc.returncode})，请查看 {LOG}')
+        try:
+            v_info = local_get_json(BASE + '/object_info/MiniMaxH3ImageToVideo', timeout=5)
+            if 'MiniMaxH3ImageToVideo' in v_info:
+                if not check_image_node:
+                    return
+                i_info = local_get_json(BASE + '/object_info/PH3ImageConditioning', timeout=5)
+                if 'PH3ImageConditioning' in i_info:
+                    return
+        except (OSError, ValueError):
+            pass
+        time.sleep(2)
+    tail = LOG.read_text(encoding='utf-8', errors='replace')[-3000:] if LOG.is_file() else ''
+    print(tail)
+    raise RuntimeError(f'H3 原生节点在 300 秒内未就绪，请查看 {LOG}')
+
+
+wait_comfy_ready(server, check_image_node=INSTALL_IMAGE)
+print(f'✅ ComfyUI 已就绪（PID {server.pid}）| 产物输出目录：{output_root}')
+try:
+    h = local_get_json(BASE + '/v1/h3-image/health', timeout=5)
+    print(
+        '🖼 OpenAI 全 BF16 生图 API 已挂载 | 权重就绪：', h.get('ready'),
+        '| 🔐 全站公网认证：', '已开启' if h.get('site_auth_enabled') else '未开启（公网开放前建议设置 H3_API_KEY）',
+        '| /view 公开放行：', h.get('allow_public_view_output'),
+    )
+    if INSTALL_IMAGE and not h.get('ready'):
+        print('   ⚠️ 生图 API 尚缺权重：', ', '.join(h.get('missing') or []))
+except Exception as exc:
+    print('⚠️ 无法读取 /v1/h3-image/health，请检查日志：', exc)
+""")
+
+C5_ULTRA_WEB = code("""#@title ⑤ 打开 ComfyUI 界面（推荐：Colab 内置代理，全屏新标签页、免密码、网址不外流）
+# 执行后点下方链接即可在新标签页打开 ComfyUI（显示 localhost 也直接点）。
+# 浏览器需登录与本 Colab 相同的 Google 账号；已预装 colab_userdata_slash_fix，左侧 Workflows 可直接打开不会 404。
+from google.colab import output as colab_output
+colab_output.serve_kernel_port_as_window(PORT)
+""")
+
+C5B_ULTRA_WEB = code("""#@title ⑤-b（公网隧道 / DramaClaw 本机固定反代）启动 Cloudflare Tunnel
+#@markdown **访问模式**：
+#@markdown - `auto`（默认）：检测到 `CF_TUNNEL_TOKEN`（表单或 Colab Secret）则走固定域名 Named Tunnel，否则自动启动免域名临时 `trycloudflare.com`（适合搭配 `tools/local_proxy.py`）。
+#@markdown - `named`（严格固定域名）：必须提供 `CF_TUNNEL_TOKEN` 与 `PUBLIC_HOSTNAME`，**绝不自动降级**到无鉴权临时链接。
+#@markdown - `quick`（临时测试）：强制启动临时 `trycloudflare.com`（无 CF Access 保护，请务必配合 `H3_API_KEY`）。
+ACCESS_MODE = "auto"  # @param ["auto", "named", "quick"]
+PUBLIC_HOSTNAME = ""  # @param {type:"string"}
+CF_TUNNEL_TOKEN = ""  # @param {type:"string"}
+
+import platform
+
+
+def normalize_hostname(hostname):
+    h = (hostname or '').strip().lower()
+    for prefix in ('https://', 'http://'):
+        if h.startswith(prefix):
+            h = h[len(prefix):]
+    h = h.rstrip('/')
+    label = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+    if len(h) > 253 or not re.fullmatch(rf'(?:{label}\\.)+{label}', h):
+        raise ValueError('请填写 Cloudflare 上已配置的 PUBLIC_HOSTNAME，例如 comfy.example.com（不含路径或端口）。')
+    return h
+
+
+def resolve_tunnel_settings(mode, hostname, form_token='', env_token=''):
+    if mode not in ('auto', 'named', 'quick'):
+        raise ValueError(f'未知访问模式: {mode}')
+    token = (form_token or '').strip() or (env_token or '').strip()
+    if mode == 'quick':
+        return 'quick', '', ''
+    if mode == 'named':
+        if not token:
+            raise RuntimeError('named 模式下必须提供 CF_TUNNEL_TOKEN（建议放在 Colab Secrets，不会自动降级到 quick）。')
+        return 'named', f'https://{normalize_hostname(hostname)}', token
+    # mode == 'auto'
+    if token:
+        named_url = f'https://{normalize_hostname(hostname)}' if (hostname or '').strip() else ''
+        return 'named', named_url, token
+    return 'quick', '', ''
+
+
+def is_quick_rate_limited(log_text):
+    lower = log_text.lower()
+    return (
+        'too many requests' in lower
+        or 'status_code=429' in lower
+        or '429 too many' in lower
+        or 'error code: 1015' in lower
+    )
+
+
+def install_cloudflared():
+    arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
+    if not arch:
+        raise RuntimeError(f'不支持的 cloudflared 架构: {platform.machine()}')
+    binary = ROOT / f'h3-ultra-web-cloudflared-{arch}'
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        release = f'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-{arch}'
+        temp = binary.with_suffix('.part')
+        try:
+            subprocess.run(['curl', '-fsSL', '--retry', '2', '--max-time', '120',
+                            '-o', str(temp), release], check=True)
+            temp.chmod(0o755)
+            subprocess.run([str(temp), '--version'], check=True, timeout=10)
+            temp.replace(binary)
+        finally:
+            temp.unlink(missing_ok=True)
+    return binary
+
+
+def start_tunnel(binary, resolved_mode, token):
+    cmd = [str(binary), 'tunnel', '--no-autoupdate']
+    env = os.environ.copy()
+    env.pop('TUNNEL_TOKEN', None)
+    if resolved_mode == 'named':
+        cmd += ['run']
+        env['TUNNEL_TOKEN'] = token
+    else:
+        cmd += ['--url', BASE]
+    with TUNNEL_LOG.open('w') as log_fh:
+        return subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=log_fh,
+            stderr=subprocess.STDOUT, env=env, start_new_session=True,
+        )
+
+
+def wait_tunnel(tunnel, comfy_proc, resolved_mode, named_url):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        status = TUNNEL_LOG.read_text(encoding='utf-8', errors='replace') if TUNNEL_LOG.is_file() else ''
+        if resolved_mode == 'quick' and is_quick_rate_limited(status):
+            raise RuntimeError(f'Quick Tunnel 创建遭到限流，请改用 named 模式；日志：{TUNNEL_LOG}')
+        if comfy_proc is not None and comfy_proc.poll() is not None:
+            raise RuntimeError(f'ComfyUI 已退出 ({comfy_proc.returncode})，请查看 {LOG}')
+        if tunnel.poll() is not None:
+            raise RuntimeError(f'cloudflared 已退出 ({tunnel.returncode})，请查看 {TUNNEL_LOG}')
+        if 'Registered tunnel connection' in status:
+            if resolved_mode == 'named':
+                return named_url
+            match = re.search(r'https://[a-z0-9-]+\\.trycloudflare\\.com\\b', status)
+            if match:
+                return match.group(0)
+        time.sleep(2)
+    raise RuntimeError(f'Cloudflare Tunnel 在 90 秒内未注册，请查看 {TUNNEL_LOG}')
+
+
+if 'server' not in globals() or server is None or server.poll() is not None:
+    raise RuntimeError('ComfyUI 尚未运行，请先执行第 ④ 格。')
+
+_env_cf_token = os.environ.get('CF_TUNNEL_TOKEN', '').strip()
+if not CF_TUNNEL_TOKEN.strip() and not _env_cf_token:
+    try:
+        from google.colab import userdata as _userdata
+        _env_cf_token = (_userdata.get('CF_TUNNEL_TOKEN') or '').strip()
+    except Exception:
+        pass
+
+resolved_mode, named_url, token = resolve_tunnel_settings(
+    ACCESS_MODE, PUBLIC_HOSTNAME, form_token=CF_TUNNEL_TOKEN, env_token=_env_cf_token,
+)
+binary = install_cloudflared()
+if 'tun' in globals() and tun is not None and tun.poll() is None:
+    stop_process(tun)
+
+if resolved_mode == 'quick' and not (os.environ.get('H3_API_KEY') or str(globals().get('effective_key') or '').strip()):
+    print('⚠️ 警告：当前为临时公网链接且未设置 H3_API_KEY，拿到链接的人都能使用你的 A100！建议先在第 ④ 格或 Secrets 设置 H3_API_KEY。', flush=True)
+
+tun = start_tunnel(binary, resolved_mode, token)
+del token
+try:
+    TUNNEL_URL = wait_tunnel(tun, server, resolved_mode, named_url)
+except Exception:
+    stop_process(tun)
+    raise
+
+if resolved_mode == 'named':
+    print('✅ Cloudflare Named Tunnel 已注册（固定域名模式）')
+    print('👉 固定域名：', TUNNEL_URL or '(已注册，请使用你在 Cloudflare Zero Trust 配置的固定域名)')
+else:
+    print('✅ Cloudflare Quick Tunnel 已注册')
+    print('👉 本次临时隧道网址：', TUNNEL_URL)
+    print('👉 本机固定反代一行热切换：')
+    print(f'   python tools/local_proxy.py set {TUNNEL_URL}')
+    print('👉 DramaClaw 永久固定填写的 Base URL（通过本机反代）：http://host.docker.internal:8189')
+
+if TUNNEL_URL and TUNNEL_URL.startswith('https://') and 'OUTPUT_ROOT' in globals():
+    try:
+        (Path(OUTPUT_ROOT) / 'current_url.txt').write_text(TUNNEL_URL + '\\n', encoding='utf-8')
+        print('📝 已记录最新网址至：', Path(OUTPUT_ROOT) / 'current_url.txt')
+    except Exception:
+        pass
+
+try:
+    h = local_get_json(BASE + '/v1/h3-image/health', timeout=5)
+    print(
+        '🖼 生图全 BF16 权重：', '✅ 已就绪' if h.get('ready') else '⏳ 尚缺权重',
+        '| 🔐 全站公网认证：', '✅ 已开启' if h.get('site_auth_enabled') else '⚠️ 未开启（建议设置 H3_API_KEY）',
+    )
+except Exception:
+    pass
+""")
+
+C6_ULTRA_WEB = code("""#@title ⑥（选用）定时监控：每 60 秒原地刷新 GPU、队列、OpenAI 生图 API 状态与日志
+#@markdown 默认不停止，每分钟原地刷新一次状态（有助维持 Jupyter Kernel 活跃，减少闲置断线）。
+#@markdown ⚠️ 监控期间会持续占用 Kernel；如需重跑上方单元格，点本格左侧 ⏹ 停止即可（不会关闭后台 ComfyUI 与隧道）。
+INTERVAL_SECONDS = 60  # @param {type:"integer"}
+#@markdown 最长运行分钟数：`0` 表示默认不停止；填正整数（如 `360`）可在时间到时自动停止监控。
+MAX_MINUTES = 0  # @param {type:"integer"}
+CLEAR_OUTPUT = True  # @param {type:"boolean"}
+
+import itertools
+
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+_interval = max(5, int(INTERVAL_SECONDS))
+_max_min = max(0, int(MAX_MINUTES))
+_start = time.monotonic()
+_log_keys = (
+    'error', 'Error', 'Traceback', 'int8', 'bf16', 'quant', 'fallback',
+    'out of memory', 'loaded', 'Prompt executed', 'h3_openai_image_api',
+)
+
+
+def _proc_status(var_name):
+    proc = globals().get(var_name)
+    if proc is None:
+        return '未由此笔记本启动'
+    rc = proc.poll()
+    return f'✅ 运行中 (PID {proc.pid})' if rc is None else f'❌ 已退出 (code={rc})'
+
+
+def _render_once(tick):
+    elapsed_min = (time.monotonic() - _start) / 60.0
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S %Z')
+    limit_str = '默认不停止' if _max_min == 0 else f'上限 {_max_min} 分钟'
+    if CLEAR_OUTPUT and clear_output is not None:
+        clear_output(wait=True)
+    print(f'=== ⏱ H3 Ultra Web 定时监控｜第 {tick} 次刷新｜{now_str} ===')
+    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str} | 显存策略：{VRAM_PROFILE}')
+    print(f"后台进程：ComfyUI = {_proc_status('server')} | Cloudflare 隧道 = {_proc_status('tun')}")
+    if globals().get('TUNNEL_URL'):
+        print('当前公网地址：', globals().get('TUNNEL_URL'))
+    try:
+        q = local_get_json(BASE + '/queue', timeout=3)
+        print(f"ComfyUI 队列：执行中 {len(q.get('queue_running') or [])} | 等待中 {len(q.get('queue_pending') or [])}")
+    except Exception:
+        pass
+    print()
+    print('=== GPU 状态（nvidia-smi）===')
+    try:
+        gpu = subprocess.run(['nvidia-smi'], capture_output=True, text=True, timeout=15)
+        print((gpu.stdout or gpu.stderr).strip())
+    except Exception as exc:
+        print('nvidia-smi 执行失败：', exc)
+    print()
+    try:
+        h = local_get_json(BASE + '/v1/h3-image/health', timeout=5)
+        print('=== OpenAI 全 BF16 生图 API 健康检查 ===')
+        print(json.dumps(h, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        print('=== OpenAI 生图 API 未响应 ===', exc)
+    print()
+    print('=== ComfyUI 关键日志 ===')
+    if LOG.is_file():
+        with LOG.open('rb') as _fh:
+            _fh.seek(0, os.SEEK_END)
+            _fh.seek(max(0, _fh.tell() - 512 * 1024))
+            log_text = _fh.read().decode('utf-8', errors='ignore')
+        lines = log_text.splitlines()
+        matched = [line for line in lines if any(k in line for k in _log_keys)]
+        if matched:
+            print('\\n'.join(matched)[-4000:])
+        else:
+            print('\\n'.join(lines[-20:])[-2000:] or '（尚无日志）')
+    else:
+        print(f'（尚未找到 {LOG}，请先运行第 ④ 格）')
+
+
+try:
+    for _tick in itertools.count(1):
+        _t0 = time.monotonic()
+        _render_once(_tick)
+        _now = time.monotonic()
+        if _max_min > 0 and (_now - _start) >= _max_min * 60:
+            print(f'\\n⏱ 已达设定上限（{_max_min} 分钟），自动结束监控（ComfyUI 与隧道仍在后台运行）。', flush=True)
+            break
+        _sleep_s = max(1.0, _interval - (_now - _t0))
+        if _max_min > 0:
+            _sleep_s = min(_sleep_s, _max_min * 60 - (_now - _start))
+        print(f'\\n下次刷新：约 {int(round(_sleep_s))} 秒后（按 ⏹ 可随时停止监控，不会关闭 ComfyUI 与隧道）', flush=True)
+        time.sleep(_sleep_s)
+except KeyboardInterrupt:
+    print('\\n⏹ 已停止定时监控（ComfyUI 与 Cloudflare 隧道仍在后台运行）。', flush=True)
+""")
+
+C7_ULTRA_WEB = code("""#@title ⑦ 诊断日志 / 手动停止后台 ComfyUI 与隧道
+#@markdown 勾选 `STOP_SERVICES` 后运行本格会优雅停止后台 ComfyUI 与 Cloudflare Tunnel 进程组（彻底停表请在 Colab 菜单点击「代码执行程序 → 断开连接并删除运行时」）。
+STOP_SERVICES = False  # @param {type:"boolean"}
+LOG_LINES = 40  # @param {type:"integer"}
+
+import json, os, subprocess
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+_log = globals().get('LOG', Path('/content/h3-ultra-web.log'))
+_tlog = globals().get('TUNNEL_LOG', Path('/content/h3-ultra-web-cloudflared.log'))
+_base = globals().get('BASE', 'http://127.0.0.1:8188')
+_get_json = globals().get('local_get_json')
+if _get_json is None:
+    def _get_json(url, timeout=5):
+        key = os.environ.get('H3_API_KEY', '').strip() or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+        hdrs = {'Authorization': f'Bearer {key}', 'X-API-Key': key} if key else {}
+        with urlopen(Request(url, headers=hdrs), timeout=timeout) as resp:
+            return json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+if STOP_SERVICES:
+    if 'tun' in globals() and tun is not None and 'stop_process' in globals():
+        stop_process(tun)
+        print('🛑 已停止 Cloudflare Tunnel')
+    if 'server' in globals() and server is not None and 'stop_process' in globals():
+        stop_process(server)
+        print('🛑 已停止 ComfyUI')
+    print('✅ 后台服务已停止。若不再使用 A100，请务必在 Colab 菜单「断开连接并删除运行时」彻底停表！\\n')
+
+print('=== GPU 状态 ===')
+print(subprocess.run(['nvidia-smi'], capture_output=True, text=True).stdout)
+try:
+    h = _get_json(_base + '/v1/h3-image/health', timeout=5)
+    print('=== OpenAI 全 BF16 生图 API 健康检查 ===')
+    print(json.dumps(h, ensure_ascii=False, indent=2))
+except Exception as exc:
+    print('=== OpenAI 生图 API 未响应 ===', exc)
+
+_keys = ('error', 'Error', 'Traceback', 'int8', 'bf16', 'quant', 'fallback', 'out of memory', 'loaded', 'Prompt executed', 'h3_openai_image_api')
+if _log.is_file():
+    _lines = _log.read_text(encoding='utf-8', errors='replace').splitlines()
+    _matched = [line for line in _lines if any(k in line for k in _keys)]
+    print(f'\\n=== ComfyUI 关键日志（共 {len(_lines)} 行）===')
+    print('\\n'.join(_matched[-int(LOG_LINES):])[-4000:] or '\\n'.join(_lines[-int(LOG_LINES):])[-4000:])
+else:
+    print(f'\\n（未找到 {_log}）')
+
+if _tlog.is_file():
+    _tlines = _tlog.read_text(encoding='utf-8', errors='replace').splitlines()
+    print(f'\\n=== Cloudflare Tunnel 日志（最后 {int(LOG_LINES)} 行）===')
+    print('\\n'.join(_tlines[-int(LOG_LINES):])[-2000:])
+""")
+
 NOTEBOOKS = {
     'H3_Digital_Human.ipynb': cells,
     'H3_Basic_ComfyUI.ipynb': [HEAD_BASIC, C1_BASIC, C2_BASIC, C3_BASIC, C3B_BASIC, C4_BASIC, C_WATCH_BASIC, C_DIAG_BASIC],
     'H3_Toybox.ipynb': TOYBOX,
     'Colab_LLM_API.ipynb': [HEAD_LLM, C1_LLM, C2_LLM, C3_LLM, C4_LLM, C5_LLM],
+    'MiniMax_H3_Ultra_Web.ipynb': [
+        HEAD_ULTRA_WEB, C1_ULTRA_WEB, C2_ULTRA_WEB, C3_ULTRA_WEB,
+        C4_ULTRA_WEB, C5_ULTRA_WEB, C5B_ULTRA_WEB, C6_ULTRA_WEB, C7_ULTRA_WEB,
+    ],
+}
+GPU_TYPES = {
+    'MiniMax_H3_Ultra_Web.ipynb': 'A100',
 }
 for fname, cs in NOTEBOOKS.items():
     nb = {'cells': cs,
-          'metadata': {'accelerator': 'GPU', 'colab': {'provenance': [], 'gpuType': 'L4'},
+          'metadata': {'accelerator': 'GPU', 'colab': {'provenance': [], 'gpuType': GPU_TYPES.get(fname, 'L4')},
                        'kernelspec': {'name': 'python3', 'display_name': 'Python 3'}},
           'nbformat': 4, 'nbformat_minor': 0}
     io.open(fname, 'w', encoding='utf-8', newline='\n').write(json.dumps(nb, ensure_ascii=False, indent=1) + '\n')
