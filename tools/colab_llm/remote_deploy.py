@@ -256,9 +256,10 @@ def create_auth_proxy_server(
 
 # ---------------------------------------------------------------- State & Logging Helpers
 class DeployState:
-    def __init__(self, work_dir: Path) -> None:
+    def __init__(self, work_dir: Path, *, echo_stdout: bool = True) -> None:
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        self.echo_stdout = echo_stdout
         self.state_path = self.work_dir / "state.json"
         self.deploy_log = self.work_dir / "deploy.log"
         self.engine_log = self.work_dir / "engine.log"
@@ -283,7 +284,8 @@ class DeployState:
 
     def log(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-        print(line, flush=True)
+        if self.echo_stdout:
+            print(line, flush=True)
         with self.deploy_log.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
 
@@ -473,10 +475,27 @@ def _wait_for_http_ready(
     raise TimeoutError(f"等待 {label} 超时（{timeout_sec}s）：\n{tail}")
 
 
+def _ensure_apt_packages(packages: list[str], state: DeployState) -> None:
+    if not packages or not shutil.which("apt-get"):
+        return
+    prefix = ["sudo"] if (hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo")) else []
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    state.log(f"安装系统依赖：{' '.join(packages)} ...")
+    _run_logged(prefix + ["apt-get", "update", "-qq"], state, env=env, timeout=180)
+    _run_logged(prefix + ["apt-get", "install", "-y", "-qq", *packages], state, env=env, timeout=300)
+
+
 # ---------------------------------------------------------------- Engine Deployers
 def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
     state.save(stage="installing_ollama")
     if not shutil.which("ollama"):
+        missing_pkgs: list[str] = []
+        if not shutil.which("zstd"):
+            missing_pkgs.append("zstd")
+        if not shutil.which("lspci"):
+            missing_pkgs.append("pciutils")
+        if missing_pkgs:
+            _ensure_apt_packages(missing_pkgs, state)
         state.log("安装 Ollama...")
         _run_logged(["bash", "-lc", "curl -fsSL https://ollama.com/install.sh | sh"], state, timeout=300)
 
@@ -660,6 +679,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
 
     if not bin_path:
         state.log("克隆并编译 CUDA 版 llama.cpp (llama-server，首次约 5–8 分钟)...")
+        _ensure_apt_packages(["libcurl4-openssl-dev"], state)
         _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], state, timeout=180)
         if not Path("/content/llama.cpp").exists():
             _run_logged(
@@ -947,7 +967,7 @@ def main(argv: list[str] | None = None) -> int:
         srv.serve_forever()
         return 0
 
-    state = DeployState(Path(args.work_dir))
+    state = DeployState(Path(args.work_dir), echo_stdout=not args.worker)
     if args.status:
         return _cmd_status(state)
 
@@ -987,11 +1007,11 @@ def main(argv: list[str] | None = None) -> int:
         for tok in (argv if argv is not None else sys.argv[1:]):
             if tok != "--background":
                 worker_argv.append(tok)
-        log_fh = state.deploy_log.open("a", encoding="utf-8")
+        worker_log = (state.work_dir / "worker.log").open("w", encoding="utf-8")
         proc = subprocess.Popen(
             worker_argv,
             stdin=subprocess.DEVNULL,
-            stdout=log_fh,
+            stdout=worker_log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
