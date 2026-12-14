@@ -284,6 +284,7 @@ HEAD_BASIC = md("""# MiniMax H3｜ComfyUI 基礎版 + OpenAI 生圖 API（Colab�
 | ② 啟動 | 背景啟動 ComfyUI（含 `/v1/images/generations`、`/v1/images/edits`、全站 `H3_API_KEY` 認證碼、Drive 產物轉存） | 約 1 分鐘 |
 | ③ 開介面 | Colab 內建代理（推薦，免密碼，走本人 Google 帳號）；③-b 是 cloudflare 隧道（供 DramaClaw / 本機反代接入） | 數秒 |
 | ④ 下載模型 | H3 影片基礎組約 37 GB ＋ 預設勾選 `INSTALL_IMAGE`（P-H3-Image 生圖權重約 10 GB，共約 47 GB） | 約 1–2 分鐘 |
+| ⑤ 定時監控（選用） | 預設不停止，每 60 秒原地刷新 GPU、背景進程、OpenAI 生圖 API 狀態與 ComfyUI 紀錄（維持 Kernel 活躍，減少閒置斷線） | 持續執行 |
 
 **推薦 DramaClaw 固定地址接入（零網域、零伺服器）**：
 1. 在本機啟動固定反代：`python tools/local_proxy.py serve --api-key "<你的H3_API_KEY>"`
@@ -547,6 +548,114 @@ try:
     print('✅ OpenAI 生圖 API 權重狀態：', '已就緒（模型：' + ', '.join(h.get('models') or []) + '）' if h.get('ready') else '尚缺：' + ', '.join(h.get('missing') or []))
 except Exception:
     pass
+""")
+
+C_WATCH_BASIC = code("""#@title ⑤（選用）定時監控：每 60 秒原地刷新 GPU、OpenAI 生圖 API 狀態與 ComfyUI 紀錄
+#@markdown 預設不停止，每分鐘原地刷新一次狀態（有助於維持 Jupyter Kernel 活躍，減少閒置斷線）。
+#@markdown ⚠️ 監控期間會持續佔用 Kernel 並消耗 GPU 運算單元；如需重跑上方儲存格，請先按本格左側的 ⏹ 停止（不會關閉背景 ComfyUI 與隧道）。
+INTERVAL_SECONDS = 60  #@param {type:"integer"}
+#@markdown 最長執行分鐘數：`0` 表示預設不停止；填正整數（如 `360`）可在時間到時自動停止監控，避免忘關持續消耗算力。
+MAX_MINUTES = 0  #@param {type:"integer"}
+#@markdown 原地刷新輸出（強烈建議開啟，避免長時間累積數百屏輸出導致瀏覽器卡死斷連）。
+CLEAR_OUTPUT = True  #@param {type:"boolean"}
+import itertools, json, os, subprocess, time, urllib.request
+from pathlib import Path
+
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+_interval = max(5, int(INTERVAL_SECONDS))
+_max_min = max(0, int(MAX_MINUTES))
+_start = time.monotonic()
+_log_keys = (
+    'error', 'Error', 'Traceback', 'int8', 'quant', 'fallback',
+    'out of memory', 'loaded', 'Prompt executed', 'h3_openai_image_api',
+)
+
+
+def _proc_status(var_name):
+    proc = globals().get(var_name)
+    if proc is None:
+        return '未由此筆記本啟動'
+    rc = proc.poll()
+    return f'✅ 運行中 (PID {proc.pid})' if rc is None else f'❌ 已退出 (code={rc})'
+
+
+def _local_get_json(url, timeout=5):
+    api_key = (
+        str(globals().get('effective_key') or '').strip()
+        or os.environ.get('H3_API_KEY', '').strip()
+        or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+    )
+    headers = {'Authorization': f'Bearer {api_key}', 'X-API-Key': api_key} if api_key else {}
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode('utf-8', errors='ignore'))
+
+
+def _render_once(tick):
+    elapsed_min = (time.monotonic() - _start) / 60.0
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S %Z')
+    limit_str = '預設不停止' if _max_min == 0 else f'上限 {_max_min} 分鐘'
+    if CLEAR_OUTPUT and clear_output is not None:
+        clear_output(wait=True)
+    print(f'=== ⏱ H3 定時監控｜第 {tick} 次刷新｜{now_str} ===')
+    print(f'已運行：{elapsed_min:.1f} 分鐘 | 間隔：{_interval} 秒 | 模式：{limit_str}')
+    print(f"背景進程：ComfyUI = {_proc_status('server')} | Cloudflare 隧道 = {_proc_status('tun')}")
+    try:
+        q = _local_get_json('http://127.0.0.1:8188/queue', timeout=3)
+        print(f"ComfyUI 佇列：執行中 {len(q.get('queue_running') or [])} | 等待中 {len(q.get('queue_pending') or [])}")
+    except Exception:
+        pass
+    print()
+    print('=== GPU 狀態（nvidia-smi）===')
+    try:
+        gpu = subprocess.run(['nvidia-smi'], capture_output=True, text=True, timeout=15)
+        print((gpu.stdout or gpu.stderr).strip())
+    except Exception as e:
+        print('nvidia-smi 執行失敗：', e)
+    print()
+    try:
+        h = _local_get_json('http://127.0.0.1:8188/v1/h3-image/health', timeout=5)
+        print('=== OpenAI 生圖 API 健康檢查 ===')
+        print(json.dumps(h, ensure_ascii=False, indent=2))
+    except Exception as e:
+        print('=== OpenAI 生圖 API 未回應 ===', e)
+    print()
+    print('=== ComfyUI 關鍵紀錄 ===')
+    log_path = Path('/content/comfyui.log')
+    if log_path.is_file():
+        with log_path.open('rb') as _fh:
+            _fh.seek(0, os.SEEK_END)
+            _fh.seek(max(0, _fh.tell() - 512 * 1024))
+            log_text = _fh.read().decode('utf-8', errors='ignore')
+        lines = log_text.splitlines()
+        matched = [l for l in lines if any(k in l for k in _log_keys)]
+        if matched:
+            print('\\n'.join(matched)[-4000:])
+        else:
+            print('\\n'.join(lines[-20:])[-2000:] or '（尚無紀錄）')
+    else:
+        print('（尚未找到 /content/comfyui.log，請先執行 ② 啟動 ComfyUI）')
+
+
+try:
+    for _tick in itertools.count(1):
+        _t0 = time.monotonic()
+        _render_once(_tick)
+        _now = time.monotonic()
+        if _max_min > 0 and (_now - _start) >= _max_min * 60:
+            print(f'\\n⏱ 已達設定上限（{_max_min} 分鐘），自動結束定時監控（ComfyUI 與隧道仍在背景運行）。', flush=True)
+            break
+        _sleep_s = max(1.0, _interval - (_now - _t0))
+        if _max_min > 0:
+            _sleep_s = min(_sleep_s, _max_min * 60 - (_now - _start))
+        print(f'\\n下次刷新：約 {int(round(_sleep_s))} 秒後（按 ⏹ 可隨時停止監控，不會關閉 ComfyUI 與隧道）', flush=True)
+        time.sleep(_sleep_s)
+except KeyboardInterrupt:
+    print('\\n⏹ 已停止定時監控（ComfyUI 與 Cloudflare 隧道仍在背景運行）。', flush=True)
 """)
 
 C_DIAG_BASIC = code("""#@title 🔍 出問題時跑這格：看 GPU、OpenAI 生圖 API 狀態與 ComfyUI 紀錄
@@ -827,7 +936,7 @@ print(open('/content/toybox.log', encoding='utf-8', errors='ignore').read()[-200
 
 NOTEBOOKS = {
     'H3_Digital_Human.ipynb': cells,
-    'H3_Basic_ComfyUI.ipynb': [HEAD_BASIC, C1_BASIC, C2_BASIC, C3_BASIC, C3B_BASIC, C4_BASIC, C_DIAG_BASIC],
+    'H3_Basic_ComfyUI.ipynb': [HEAD_BASIC, C1_BASIC, C2_BASIC, C3_BASIC, C3B_BASIC, C4_BASIC, C_WATCH_BASIC, C_DIAG_BASIC],
     'H3_Toybox.ipynb': TOYBOX,
 }
 for fname, cs in NOTEBOOKS.items():
