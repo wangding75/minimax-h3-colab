@@ -66,6 +66,7 @@ ASPECTS = {
 }
 
 MENTION_RE = re.compile(r"@(?:圖片|图片|Image)\s?(\d+)", re.IGNORECASE)
+BARE_IMAGE_REF_RE = re.compile(r"(?<!@)\bImage\s+([1-9]\d?)\b")
 SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX×]\s*(\d+)\s*$")
 RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*$")
 DATA_URL_RE = re.compile(r"^data:([^;,]+)?;base64,(.+)$", re.IGNORECASE | re.DOTALL)
@@ -152,10 +153,12 @@ def resolve_dimensions(
 
 
 def normalize_prompt(prompt: str, ref_count: int) -> str:
-    """Convert @图片N / @圖片N / @ImageN mentions to P-H3-Image's native <Picture N> tags."""
+    """Convert @图片N / @圖片N / @ImageN (and bare Image N when <Picture N> is absent) to <Picture N>."""
     text = str(prompt or "").strip()
     if not text or ref_count <= 0:
         return text
+
+    had_native_tags = "<Picture " in text
 
     def _repl(match: re.Match[str]) -> str:
         idx = int(match.group(1))
@@ -163,7 +166,10 @@ def normalize_prompt(prompt: str, ref_count: int) -> str:
             return f"<Picture {idx}>"
         return match.group(0)
 
-    return MENTION_RE.sub(_repl, text)
+    text = MENTION_RE.sub(_repl, text)
+    if not had_native_tags:
+        text = BARE_IMAGE_REF_RE.sub(_repl, text)
+    return text
 
 
 def pick_seed(raw_seed: Any, rng: random.Random | None = None) -> int:

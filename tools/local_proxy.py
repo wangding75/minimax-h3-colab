@@ -18,9 +18,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import io
 import ipaddress
 import json
+import mimetypes
 import os
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -31,6 +35,9 @@ DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / ".local_proxy.json"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8189
 DEFAULT_TIMEOUT_SECONDS = 660.0
+DEFAULT_REF_MAX_EDGE = 1024
+DEFAULT_LOCAL_INLINE_HOSTS = frozenset({"127.0.0.1", "localhost", "host.docker.internal", "api"})
+BARE_IMAGE_REF_RE = re.compile(r"(?<!@)\bImage\s+([1-9]\d?)\b")
 
 HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -102,6 +109,94 @@ def is_private_or_loopback_ip(remote: str | None) -> bool:
         return False
 
 
+def get_local_inline_hosts() -> set[str]:
+    hosts = set(DEFAULT_LOCAL_INLINE_HOSTS)
+    extra = os.environ.get("H3_LOCAL_INLINE_HOSTS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().lower()
+        if cleaned:
+            hosts.add(cleaned)
+    return hosts
+
+
+def resolve_relay_dir(configured_dir: str | Path | None = None) -> Path | None:
+    raw = str(configured_dir or "").strip() or os.environ.get("H3_LOCAL_RELAY_DIR", "").strip()
+    if not raw:
+        return None
+    return Path(raw).resolve()
+
+
+def resolve_relay_file(base_dir: Path, rel_path: str) -> Path:
+    rel = str(rel_path or "").lstrip("/")
+    if not rel or "\\" in rel or ".." in Path(rel).parts:
+        raise ValueError("invalid relay path")
+    target = (base_dir / rel).resolve()
+    try:
+        target.relative_to(base_dir)
+    except ValueError as exc:
+        raise PermissionError("forbidden path") from exc
+    return target
+
+
+def shrink_ref_image(
+    img_bytes: bytes,
+    ctype: str,
+    *,
+    max_edge: int | None = None,
+) -> tuple[bytes, str]:
+    """Downscale oversized local reference images to <=max_edge JPEG to avoid tunnel timeouts."""
+    if max_edge is None:
+        raw_edge = os.environ.get("H3_REF_MAX_EDGE", str(DEFAULT_REF_MAX_EDGE)).strip()
+        try:
+            max_edge = int(raw_edge) if raw_edge else DEFAULT_REF_MAX_EDGE
+        except ValueError:
+            max_edge = DEFAULT_REF_MAX_EDGE
+    if max_edge <= 0 or not img_bytes:
+        return img_bytes, ctype
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(img_bytes)) as opened:
+            im = ImageOps.exif_transpose(opened)
+            w, h = im.size
+            if max(w, h) <= max_edge and ctype == "image/jpeg" and len(img_bytes) <= 450_000:
+                return img_bytes, ctype
+            if max(w, h) > max_edge:
+                scale = max_edge / float(max(w, h))
+                resampling = getattr(Image, "Resampling", Image).LANCZOS
+                im = im.resize(
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    resampling,
+                )
+            has_alpha = im.mode in ("RGBA", "LA") or (
+                im.mode == "P" and "transparency" in im.info
+            )
+            if has_alpha:
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.getchannel("A"))
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=90, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return img_bytes, ctype
+
+
+def normalize_bare_image_refs(prompt: str, ref_count: int) -> str:
+    """Convert bare `Image N` mentions to `<Picture N>` when native tags are absent."""
+    if not prompt or ref_count <= 0 or "<Picture " in prompt:
+        return prompt
+
+    def _repl(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        return f"<Picture {idx}>" if 1 <= idx <= ref_count else match.group(0)
+
+    return BARE_IMAGE_REF_RE.sub(_repl, prompt)
+
+
 def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
     default_http_proxy = (
         os.environ.get("HTTPS_PROXY")
@@ -114,6 +209,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
         "upstream_url": "",
         "api_key": "",
         "http_proxy": default_http_proxy,
+        "relay_dir": os.environ.get("H3_LOCAL_RELAY_DIR", "").strip(),
     }
     if path.is_file():
         try:
@@ -125,6 +221,8 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> dict[str, str]:
                     cfg["api_key"] = str(raw["api_key"]).strip()
                 if "http_proxy" in raw and raw["http_proxy"] is not None:
                     cfg["http_proxy"] = str(raw["http_proxy"]).strip()
+                if "relay_dir" in raw and raw["relay_dir"] is not None:
+                    cfg["relay_dir"] = str(raw["relay_dir"]).strip()
         except Exception as exc:
             print(f"[local_proxy] warning: failed reading {path}: {exc}", file=sys.stderr)
     return cfg
@@ -137,6 +235,8 @@ def save_config(cfg: dict[str, str], path: Path = DEFAULT_CONFIG_PATH) -> None:
         "api_key": cfg.get("api_key", ""),
         "http_proxy": cfg.get("http_proxy", ""),
     }
+    if str(cfg.get("relay_dir") or "").strip():
+        data["relay_dir"] = str(cfg["relay_dir"]).strip()
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
@@ -155,6 +255,7 @@ def create_proxy_app(
         else "",
         "api_key": str(initial_config.get("api_key") or "").strip(),
         "http_proxy": str(initial_config.get("http_proxy") or "").strip(),
+        "relay_dir": str(initial_config.get("relay_dir") or "").strip(),
     }
 
     def _public_status() -> dict[str, Any]:
@@ -164,6 +265,7 @@ def create_proxy_app(
             "api_key_configured": bool(state["api_key"]),
             "api_key_preview": mask_secret(state["api_key"]),
             "http_proxy": state["http_proxy"],
+            "relay_enabled": resolve_relay_dir(state["relay_dir"]) is not None,
         }
 
     def _build_upstream_headers(req_headers: Any) -> dict[str, str]:
@@ -250,6 +352,146 @@ def create_proxy_app(
                 await ws_server.close(code=1011, message=str(exc).encode("utf-8")[:120])
         return ws_server
 
+    async def _serve_local_relay(req: web.Request) -> web.StreamResponse:
+        if not is_private_or_loopback_ip(req.remote):
+            return web.json_response({"error": "forbidden remote peer"}, status=403)
+        base_dir = resolve_relay_dir(state["relay_dir"])
+        if base_dir is None:
+            return web.json_response(
+                {"error": "local relay dir not configured (set --relay-dir or H3_LOCAL_RELAY_DIR)"},
+                status=404,
+            )
+        try:
+            target = resolve_relay_file(base_dir, req.match_info.get("tail", ""))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        if not target.is_file():
+            return web.json_response({"error": "relay file not found"}, status=404)
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        return web.Response(body=target.read_bytes(), content_type=ctype)
+
+    async def _preprocess_image_edits_json(
+        raw_body: bytes, session: aiohttp.ClientSession
+    ) -> bytes:
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            return raw_body
+        if not isinstance(payload, dict):
+            return raw_body
+
+        local_hosts = get_local_inline_hosts()
+        relay_base_dir = resolve_relay_dir(state["relay_dir"])
+
+        async def _maybe_inline(val: Any) -> Any:
+            if not isinstance(val, str):
+                return val
+            s = val.strip()
+            if not s.startswith(("http://", "https://")):
+                return val
+            parsed = urllib.parse.urlsplit(s)
+            host = (parsed.hostname or "").lower()
+            if host not in local_hosts:
+                return val
+            if relay_base_dir is not None and parsed.path.startswith("/_relay/"):
+                rel = urllib.parse.unquote(parsed.path[len("/_relay/") :])
+                try:
+                    target = resolve_relay_file(relay_base_dir, rel)
+                except (ValueError, PermissionError) as exc:
+                    raise RuntimeError(f"invalid local relay URL {s}: {exc}") from exc
+                if not target.is_file():
+                    raise RuntimeError(f"local relay file not found: {parsed.path}")
+                ctype = mimetypes.guess_type(str(target))[0] or "image/jpeg"
+                raw_b, ctype = shrink_ref_image(target.read_bytes(), ctype)
+                b64 = base64.b64encode(raw_b).decode("ascii")
+                return f"data:{ctype};base64,{b64}"
+
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            local_fetch = urllib.parse.urlunsplit(
+                (parsed.scheme, f"127.0.0.1:{port}", parsed.path, parsed.query, "")
+            )
+            async with session.get(
+                local_fetch, proxy=None, timeout=aiohttp.ClientTimeout(total=30)
+            ) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"local image fetch {local_fetch} returned HTTP {r.status}")
+                img_bytes = await r.read()
+                ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if not ctype.startswith("image/"):
+                    ctype = mimetypes.guess_type(parsed.path)[0] or "image/jpeg"
+                img_bytes, ctype = shrink_ref_image(img_bytes, ctype)
+                b64 = base64.b64encode(img_bytes).decode("ascii")
+                return f"data:{ctype};base64,{b64}"
+
+        changed = False
+        img_count = 0
+
+        async def _transform_item(item: Any) -> Any:
+            nonlocal changed, img_count
+            if isinstance(item, str):
+                if item.strip():
+                    img_count += 1
+                new_item = await _maybe_inline(item)
+                if new_item != item:
+                    changed = True
+                return new_item
+            if isinstance(item, dict):
+                out = item
+                if isinstance(item.get("image_url"), str):
+                    if item["image_url"].strip():
+                        img_count += 1
+                    new_u = await _maybe_inline(item["image_url"])
+                    if new_u != item["image_url"]:
+                        out = dict(out)
+                        out["image_url"] = new_u
+                        changed = True
+                elif isinstance(item.get("image_url"), dict) and isinstance(
+                    item["image_url"].get("url"), str
+                ):
+                    orig_u = item["image_url"]["url"]
+                    if orig_u.strip():
+                        img_count += 1
+                    new_u = await _maybe_inline(orig_u)
+                    if new_u != orig_u:
+                        out = dict(out)
+                        nested = dict(item["image_url"])
+                        nested["url"] = new_u
+                        out["image_url"] = nested
+                        changed = True
+                elif isinstance(item.get("url"), str):
+                    if item["url"].strip():
+                        img_count += 1
+                    new_u = await _maybe_inline(item["url"])
+                    if new_u != item["url"]:
+                        out = dict(out)
+                        out["url"] = new_u
+                        changed = True
+                elif isinstance(item.get("b64_json"), str) and item["b64_json"].strip():
+                    img_count += 1
+                return out
+            return item
+
+        for key in ("image", "images", "image_urls", "reference_images"):
+            if key not in payload or payload[key] is None:
+                continue
+            raw_val = payload[key]
+            if isinstance(raw_val, list):
+                new_list = [await _transform_item(item) for item in raw_val]
+                payload[key] = new_list
+            else:
+                payload[key] = await _transform_item(raw_val)
+
+        prompt_val = payload.get("prompt")
+        if img_count >= 1 and isinstance(prompt_val, str):
+            new_prompt = normalize_bare_image_refs(prompt_val, img_count)
+            if new_prompt != prompt_val:
+                payload["prompt"] = new_prompt
+                changed = True
+
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8") if changed else raw_body
+
     async def _proxy_all(req: web.Request) -> web.StreamResponse:
         if not is_private_or_loopback_ip(req.remote):
             return web.json_response({"error": "forbidden remote peer"}, status=403)
@@ -275,6 +517,26 @@ def create_proxy_app(
         proxy_arg = state["http_proxy"] or None
         session: aiohttp.ClientSession = req.app[client_session_key]
         body_bytes = await req.read() if req.can_read_body else None
+
+        if (
+            body_bytes
+            and req.method.upper() == "POST"
+            and req.path.rstrip("/").endswith("/images/edits")
+            and "application/json" in req.headers.get("Content-Type", "").lower()
+        ):
+            try:
+                body_bytes = await _preprocess_image_edits_json(body_bytes, session)
+            except Exception as exc:
+                return web.json_response(
+                    {
+                        "error": {
+                            "message": f"Failed to inline local reference image: {exc}",
+                            "type": "server_error",
+                            "code": "local_image_inline_error",
+                        }
+                    },
+                    status=502,
+                )
 
         try:
             async with session.request(
@@ -322,6 +584,7 @@ def create_proxy_app(
     app.on_cleanup.append(_on_cleanup)
     app.router.add_get("/_proxy/status", _admin_status)
     app.router.add_post("/_proxy/config", _admin_update)
+    app.router.add_get("/_relay/{tail:.*}", _serve_local_relay)
     app.router.add_route("*", "/{tail:.*}", _proxy_all)
     return app
 
@@ -350,6 +613,8 @@ def cmd_serve(args: argparse.Namespace) -> None:
         cfg["api_key"] = args.api_key.strip()
     if args.http_proxy is not None:
         cfg["http_proxy"] = args.http_proxy.strip()
+    if args.relay_dir is not None:
+        cfg["relay_dir"] = args.relay_dir.strip()
     save_config(cfg, cfg_path)
 
     print(f"[local_proxy] Listening on http://{args.host}:{args.port}", flush=True)
@@ -360,6 +625,7 @@ def cmd_serve(args: argparse.Namespace) -> None:
         flush=True,
     )
     print(f"[local_proxy] Outbound proxy:     {cfg['http_proxy'] or '(direct)'}", flush=True)
+    print(f"[local_proxy] Local relay dir:    {cfg.get('relay_dir') or '(disabled)'}", flush=True)
     app = create_proxy_app(cfg, config_path=cfg_path)
     web.run_app(app, host=args.host, port=args.port, print=None)
 
@@ -430,6 +696,11 @@ def main() -> None:
     p_serve.add_argument("--upstream", default=None, help="Initial Colab URL")
     p_serve.add_argument("--api-key", default=None, help="H3_API_KEY to inject on upstream requests")
     p_serve.add_argument("--http-proxy", default=None, help="Outbound HTTP proxy (e.g. http://127.0.0.1:33210, '' for direct)")
+    p_serve.add_argument(
+        "--relay-dir",
+        default=None,
+        help="Optional local directory served at /_relay/ for private-network clients (disabled by default; env: H3_LOCAL_RELAY_DIR)",
+    )
     p_serve.set_defaults(func=cmd_serve)
 
     p_set = sub.add_parser("set", help="Hot-switch upstream Colab URL (and optional API key)")
