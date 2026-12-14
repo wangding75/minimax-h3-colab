@@ -554,7 +554,7 @@ def create_proxy_app(
                         continue
                     resp.headers.add(k, v)
                 await resp.prepare(req)
-                async for chunk in upstream_resp.content.iter_chunked(65536):
+                async for chunk in upstream_resp.content.iter_any():
                     await resp.write(chunk)
                 await resp.write_eof()
                 return resp
@@ -663,9 +663,17 @@ def cmd_set(args: argparse.Namespace) -> None:
                 "| output_dir=",
                 health.get("output_dir"),
             )
-        except Exception as exc:
-            print(f"[local_proxy] Warning: health check via proxy failed: {exc}", file=sys.stderr)
-            sys.exit(1)
+        except Exception as img_exc:
+            try:
+                _, models = _http_json(f"http://127.0.0.1:{args.port}/v1/models", timeout=15)
+                ids = [m.get("id") for m in (models.get("data") or []) if isinstance(m, dict) and m.get("id")]
+                print("[local_proxy] Live LLM check OK | /v1/models =", ", ".join(ids) or "(empty)")
+            except Exception as llm_exc:
+                print(
+                    f"[local_proxy] Warning: health check via proxy failed (h3-image: {img_exc}; llm: {llm_exc})",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -680,9 +688,17 @@ def cmd_status(args: argparse.Namespace) -> None:
             _, health = _http_json(f"http://127.0.0.1:{args.port}/v1/h3-image/health", timeout=15)
             print("=== Upstream /v1/h3-image/health ===")
             print(json.dumps(health, ensure_ascii=False, indent=2))
-        except Exception as exc:
-            print(f"[local_proxy] Upstream health check failed: {exc}", file=sys.stderr)
-            sys.exit(1)
+        except Exception as img_exc:
+            try:
+                _, models = _http_json(f"http://127.0.0.1:{args.port}/v1/models", timeout=15)
+                print("=== Upstream /v1/models ===")
+                print(json.dumps(models, ensure_ascii=False, indent=2))
+            except Exception as llm_exc:
+                print(
+                    f"[local_proxy] Upstream health check failed (h3-image: {img_exc}; llm: {llm_exc})",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
 
 def main() -> None:

@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
-"""產生兩本 Colab 筆記本（在 repo 根目錄執行：python tools/build_notebooks.py）
-  H3_Basic_ComfyUI.ipynb   基礎：ComfyUI＋H3 模型組，不帶工作流
+"""產生 Colab 筆記本（在 repo 根目錄執行：python tools/build_notebooks.py）
+  H3_Basic_ComfyUI.ipynb   基礎：ComfyUI＋H3 模型組＋OpenAI 生圖 API
   H3_Digital_Human.ipynb   數字人：基礎＋工作流＋上傳照片／貼提示詞／生成
+  H3_Toybox.ipynb          Toybox 網頁前端
+  Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 6 套合併精簡預設＋強制驗卡＋鑑權隧道）
 筆記本是產物，要改請改這支再重新產生。"""
 import json, io, os
 
@@ -10,6 +12,9 @@ os.chdir(ROOT)
 api = json.load(io.open('workflows/H3_digital_human_api.json', encoding='utf-8'))
 fix_src = io.open('tools/userdata_slash_fix.py', encoding='utf-8').read()
 image_api_src = io.open('tools/h3_openai_image_api.py', encoding='utf-8').read()
+llm_presets_src = io.open('tools/colab_llm/presets.py', encoding='utf-8').read()
+llm_check_gpu_src = io.open('tools/colab_llm/check_gpu.py', encoding='utf-8').read()
+llm_remote_deploy_src = io.open('tools/colab_llm/remote_deploy.py', encoding='utf-8').read()
 ui_wf = io.open('workflows/H3_digital_human.json', encoding='utf-8').read()
 sample_prompt = api['7']['inputs']['prompt']
 api['7']['inputs']['prompt'] = ''
@@ -934,10 +939,536 @@ print(open('/content/toybox.log', encoding='utf-8', errors='ignore').read()[-200
 """),
 ]
 
+# ------------------------------------------------------------------ Colab_LLM_API.ipynb
+HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 6 套合并精简预设）
+
+在 Google Colab（`L4` / `A100` / `G4`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），内置 **前置验卡防 T4 静默降级**、**全引擎 Bearer / X-API-Key 鉴权** 与 **Cloudflare 隧道**。
+
+> 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。
+
+### 6 套合并精简预设（3 场景 × 3 卡型，同卡同模型已合并）
+
+| 预设名 | 适用场景 | 卡型 | 模型（默认 Ollama） | 上下文 / 并发 | 默认温度 | 说明 |
+|---|---|---|---|---|---:|---|
+| `l4-re-code` | 逆向 + Code | `L4` | `qwen3-coder:30b` | 32K / 1 | 0.15 | 30B-A3B MoE，极速吐字 + 强 MCP / IDE Tool Calling |
+| `l4-writing` | 中文写作 / 漫剧 | `L4` | `qwen3:30b-a3b` | 32K / 1 | 0.75 | 30B-A3B MoE，中文文采/对白多样性与速度兼得 |
+| `a100-all` | 逆向 + Code + 写作 | `A100` | `qwen3:32b` | 32K / 2 | 0.20 | 32B Dense 三合一主力（写作可覆盖温度 `0.75` + 重复惩罚 `1.08`） |
+| `g4-re` | 逆向分析 | `G4` | `gpt-oss:120b` | 64K / 2 | 0.15 | 96GB 单卡逆向旗舰（Tools + Thinking） |
+| `g4-code` | Code 开发 | `G4` | `qwen3-coder-next` | 64K / 2 | 0.15 | 96GB 仓库级编程与长周期自主 Agent 旗舰 |
+| `g4-writing` | 中文写作 / 漫剧 | `G4` | `qwen3:32b-q8_0` | 64K / 2 | 0.75 | 96GB 近无损 Q8_0 Dense 32B + 64K 设定集高并发洗稿 |
+
+### 执行步骤
+
+| 步骤 | 做什么 |
+|---|---|
+| ① 选预设＋强制验卡 | 先检测真实 GPU / 显存 / Compute Capability（拦截 `T4` 降级与卡型不符，不通过直接停下不装任何东西），读取密鑰并生成配置 |
+| ② 部署引擎＋内置 API＋隧道 | 安装启动引擎（默认 Ollama + FlashAttention + Q8_0 KV Cache + 流式鉴权反代；可切 vLLM / llama.cpp），拉取模型并暴露 `https://.../v1` |
+| ③ 内置 API 自检 | 自动验证无 Key 返回 `401`、带 Key 拉取 `/v1/models` 并实测流式对话与首字延迟 |
+| ④ 定时监控（选用） | 每 60 秒原地刷新 GPU、引擎/隧道进程、API 探活与日志，维持 Kernel 活跃减少闲置断连 |
+| ⑤ 诊断日志 / 停止服务 | 查看完整日志或一键停止后台引擎与隧道 |
+
+**Colab 密鑰建议（左侧栏 🔑）**：
+- `LLM_API_KEY`（推荐）：固定 API 鉴权 Key；留空则自动生成随机 `sk-colab-...`
+- `HF_TOKEN`（选用，唯读）：切换 vLLM / llama.cpp 拉取 Hugging Face 模型时防限速
+- `CF_TUNNEL_TOKEN`（选用）：Cloudflare Named Tunnel Token（固定域名用）；留空自动开临时 `trycloudflare.com`
+
+**本机固定地址接入（可选，免每次改客户端 Base URL）**：
+1. 本机启动独立端口反代（避开 ComfyUI 默认的 8189）：`python tools/local_proxy.py serve --port 8190 --config tools/.local_proxy_llm.json --api-key "<API_KEY>"`
+2. Cline / Roo Code / Aider / OpenCode / DramaClaw / IDA MCP 永久填 `http://127.0.0.1:8190/v1`（Docker 内填 `http://host.docker.internal:8190/v1`）；
+3. 每次 Colab 重启跑完 ② 后，复制打印的热切换命令执行即可。""")
+
+C1_LLM = code(
+    "#@title ① 选择预设＋强制前置验卡（拦截 T4 降级与卡型不符，不通过不装任何东西）\n"
+    "LLM_PRESETS_SRC = " + repr(llm_presets_src) + "\n"
+    "LLM_CHECK_GPU_SRC = " + repr(llm_check_gpu_src) + "\n"
+    "LLM_REMOTE_DEPLOY_SRC = " + repr(llm_remote_deploy_src) + "\n"
+    """#@markdown **选择预设（6 套合并精简版：L4 / A100 / G4）**：
+PRESET = "l4-re-code"  #@param ["l4-re-code", "l4-writing", "a100-all", "g4-re", "g4-code", "g4-writing"]
+#@markdown 🔐 **API 鉴权 Key（强烈建议保留鉴权）**：留空优先读 Colab 密鑰 `LLM_API_KEY`，仍空则自动生成随机 `sk-colab-...` Key。
+API_KEY = ""  #@param {type:"string"}
+#@markdown **挂载 Google Drive 缓存模型/二进制**：开启后模型存在 `我的云端硬盘/ollama_models` 等目录，重开 Colab 免重复下载。
+USE_DRIVE_CACHE = False  #@param {type:"boolean"}
+#@markdown **严格校验卡型一致（推荐开启）**：要求实际分到的 GPU 与预设卡型完全一致；取消勾选可允许用更强卡（如 A100/G4）跑低档预设，但仍强制拦截 T4。
+STRICT_GPU_MATCH = True  #@param {type:"boolean"}
+#@markdown ---
+#@markdown **高级覆盖（留默认即按预设运行）**：
+OVERRIDE_ENGINE = ""  #@param ["", "ollama", "vllm", "llamacpp"]
+OVERRIDE_MODEL = ""  #@param {type:"string"}
+OVERRIDE_CTX = 0  #@param {type:"integer"}
+OVERRIDE_TEMPERATURE = -1.0  #@param {type:"number"}
+OVERRIDE_REPEAT_PENALTY = 0.0  #@param {type:"number"}
+
+import importlib, json, os, secrets, sys
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+(WORK_DIR / 'presets.py').write_text(LLM_PRESETS_SRC, encoding='utf-8')
+(WORK_DIR / 'check_gpu.py').write_text(LLM_CHECK_GPU_SRC, encoding='utf-8')
+(WORK_DIR / 'remote_deploy.py').write_text(LLM_REMOTE_DEPLOY_SRC, encoding='utf-8')
+
+if str(WORK_DIR) not in sys.path:
+    sys.path.insert(0, str(WORK_DIR))
+import presets as _llm_presets
+import check_gpu as _llm_check_gpu
+_llm_presets = importlib.reload(_llm_presets)
+_llm_check_gpu = importlib.reload(_llm_check_gpu)
+
+cfg = _llm_presets.get_preset(PRESET)
+engine = OVERRIDE_ENGINE.strip().lower() or cfg['engine']
+model = OVERRIDE_MODEL.strip() or cfg['model']
+alias = cfg.get('alias') or PRESET
+if OVERRIDE_MODEL.strip() and engine != 'ollama':
+    alias = OVERRIDE_MODEL.strip()
+num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
+num_parallel = int(cfg.get('num_parallel', 2))
+temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
+repeat_penalty = (
+    float(OVERRIDE_REPEAT_PENALTY)
+    if float(OVERRIDE_REPEAT_PENALTY) > 0
+    else cfg.get('repeat_penalty')
+)
+
+probe = _llm_check_gpu.probe_gpu_and_system('/content')
+gpu_res = _llm_check_gpu.evaluate_gpu(
+    probe,
+    expect_gpu=cfg['gpu'] if STRICT_GPU_MATCH else None,
+    min_vram_gb=float(cfg.get('min_vram_gb', 20.0)),
+    min_cc=8.0,
+    min_disk_gb=float(cfg.get('min_disk_gb', 25.0)),
+    allow_t4=False,
+    strict_disk=False,
+)
+print(_llm_check_gpu.format_report(gpu_res))
+if not gpu_res['ok']:
+    raise RuntimeError(
+        '前置验卡未通过（未安装任何组件）！请到「代码执行程序 → 更改运行时类型」切换为 '
+        + cfg['gpu']
+        + ' GPU 后重跑 ①。'
+    )
+
+# 读取 Colab 密鑰（LLM_API_KEY / HF_TOKEN / CF_TUNNEL_TOKEN）
+for _sec_name in ('LLM_API_KEY', 'HF_TOKEN', 'CF_TUNNEL_TOKEN'):
+    try:
+        from google.colab import userdata
+        _val = (userdata.get(_sec_name) or '').strip()
+        if _val:
+            os.environ[_sec_name] = _val
+            print(f'🔑 已从 Colab 密鑰读到 {_sec_name}')
+    except Exception:
+        pass
+
+if USE_DRIVE_CACHE and not Path('/content/drive/MyDrive').is_dir():
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+        print('💾 已挂载 Google Drive 缓存目录：/content/drive/MyDrive')
+    except Exception as _e:
+        print('⚠️ 挂载 Google Drive 失败，将改用本地临时磁盘：', _e)
+
+LLM_EFFECTIVE_KEY = (
+    API_KEY.strip()
+    or os.environ.get('LLM_API_KEY', '').strip()
+    or str(globals().get('LLM_EFFECTIVE_KEY') or '').strip()
+    or f'sk-colab-{secrets.token_hex(16)}'
+)
+
+LLM_DEPLOY_CFG = {
+    'preset': PRESET,
+    'engine': engine,
+    'model': model,
+    'alias': alias,
+    'ctx': num_ctx,
+    'num_parallel': num_parallel,
+    'temperature': temperature,
+    'repeat_penalty': repeat_penalty,
+    'gpu_memory_utilization': 0.90,
+    'tool_call_parser': cfg.get('tool_call_parser', ''),
+    'quantization': cfg.get('quantization', ''),
+    'api_key': LLM_EFFECTIVE_KEY,
+    'hf_token': os.environ.get('HF_TOKEN', '').strip(),
+    'cf_tunnel_token': os.environ.get('CF_TUNNEL_TOKEN', '').strip(),
+    'drive_cache': bool(USE_DRIVE_CACHE),
+    'expect_gpu': cfg['gpu'] if STRICT_GPU_MATCH else '',
+    'min_vram_gb': float(cfg.get('min_vram_gb', 20.0)),
+    'min_cc': 8.0,
+    'min_disk_gb': float(cfg.get('min_disk_gb', 25.0)),
+    'allow_t4': False,
+    'strict_disk': False,
+    'ready_timeout': 900,
+}
+(WORK_DIR / 'deploy_config.json').write_text(
+    json.dumps(LLM_DEPLOY_CFG, ensure_ascii=False, indent=2), encoding='utf-8'
+)
+
+print('\\n=== ✅ 验卡通过，部署配置已生成 ===')
+print(f"  预设 / 场景 : {PRESET} ({'+'.join(cfg['scenarios'])})")
+print(f"  目标 GPU    : {cfg['gpu']} | 实际：{gpu_res['gpu']['name']} ({gpu_res['gpu']['vram_gib']:.1f} GiB)")
+print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
+print(f"  上下文/并发 : {num_ctx} / {num_parallel} | 温度：{temperature} | repeat_penalty：{repeat_penalty}")
+print(f"  API 鉴权    : ✅ 已开启 ({LLM_EFFECTIVE_KEY[:8]}...{LLM_EFFECTIVE_KEY[-4:]})")
+print('👉 请继续执行 ② 启动 LLM 引擎与内置 OpenAI API 隧道。')
+"""
+)
+
+C2_LLM = code("""#@title ② 一键部署 LLM 引擎＋内置 OpenAI 鉴权 API＋Cloudflare 隧道
+#@markdown **选用：Cloudflare Named Tunnel Token（固定域名用）**：留空沿用 Colab 密鑰 `CF_TUNNEL_TOKEN`；皆留空自动开临时 `trycloudflare.com`。
+CF_TUNNEL_TOKEN = ""  #@param {type:"string"}
+#@markdown 若使用 Named Tunnel，可填你的固定域名（如 `https://llm.example.com`）便于打印客户端配置。
+FIXED_PUBLIC_URL = ""  #@param {type:"string"}
+#@markdown 本机固定反代端口号（仅用于打印热切换命令；默认 `8190` 避开 ComfyUI 的 `8189`）。
+LOCAL_PROXY_PORT = 8190  #@param {type:"integer"}
+#@markdown 引擎启动超时（秒；vLLM / llama.cpp 首次下载大模型可调大）。
+READY_TIMEOUT = 900  #@param {type:"integer"}
+
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+CFG_PATH = WORK_DIR / 'deploy_config.json'
+STATE_PATH = WORK_DIR / 'state.json'
+DEPLOY_LOG = WORK_DIR / 'deploy.log'
+
+if not CFG_PATH.is_file():
+    raise RuntimeError('尚未找到 deploy_config.json，请先执行 ① 完成选预设与强制验卡！')
+
+cfg = json.loads(CFG_PATH.read_text(encoding='utf-8'))
+cf_token = CF_TUNNEL_TOKEN.strip() or os.environ.get('CF_TUNNEL_TOKEN', '').strip() or str(cfg.get('cf_tunnel_token') or '').strip()
+cfg['cf_tunnel_token'] = cf_token
+cfg['ready_timeout'] = max(120, int(READY_TIMEOUT))
+CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+
+print(f"🚀 开始部署：{cfg['engine']} | {cfg['model']} (ctx={cfg['ctx']}, parallel={cfg.get('num_parallel', 2)}) ...", flush=True)
+kick = subprocess.run(
+    [sys.executable, str(WORK_DIR / 'remote_deploy.py'), '--config', str(CFG_PATH), '--background'],
+    text=True,
+    capture_output=True,
+)
+if kick.stdout.strip():
+    print(kick.stdout.strip(), flush=True)
+if kick.stderr.strip():
+    print(kick.stderr.strip(), flush=True)
+if kick.returncode != 0:
+    raise RuntimeError(f'启动部署失败（exit {kick.returncode}），请检查上方输出与 GPU 验卡结果。')
+
+_ansi_re = re.compile(r'\\x1b\\[[0-9;?]*[A-Za-z]')
+_printed_lines = 0
+_last_stage = ''
+_t0 = time.monotonic()
+_deadline = _t0 + max(1800, int(READY_TIMEOUT) + 900)
+_state = {}
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+while time.monotonic() < _deadline:
+    time.sleep(2)
+    if DEPLOY_LOG.is_file():
+        raw_lines = DEPLOY_LOG.read_text(encoding='utf-8', errors='replace').splitlines()
+        if len(raw_lines) > _printed_lines:
+            new_batch = raw_lines[_printed_lines:]
+            _printed_lines = len(raw_lines)
+            _last_clean = ''
+            for ln in new_batch:
+                clean = _ansi_re.sub('', ln).replace('\\r', '').strip()
+                if not clean or clean == _last_clean:
+                    continue
+                _last_clean = clean
+                print('  ', clean, flush=True)
+    if not STATE_PATH.is_file():
+        continue
+    try:
+        _state = json.loads(STATE_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    stage = str(_state.get('stage') or '')
+    status = str(_state.get('status') or '')
+    if stage and stage != _last_stage:
+        print(f"[{(time.monotonic() - _t0) / 60.0:4.1f} 分] 阶段：{stage} ({status})", flush=True)
+        _last_stage = stage
+    if status == 'ready':
+        break
+    if status == 'failed':
+        raise RuntimeError('远端部署失败：' + str(_state.get('error') or '请跑 ⑤ 查看日志'))
+    if status == 'running' and _state.get('worker_pid') and not _pid_alive(_state.get('worker_pid')):
+        raise RuntimeError('部署后台进程异常退出，请跑 ⑤ 查看 deploy.log / engine.log')
+else:
+    raise TimeoutError('等待部署就绪超时，请跑 ⑤ 查看 deploy.log / engine.log')
+
+raw_pub = str(_state.get('public_url') or '')
+if FIXED_PUBLIC_URL.strip() and not raw_pub.startswith('https://'):
+    LLM_PUBLIC_URL = FIXED_PUBLIC_URL.strip().rstrip('/')
+else:
+    LLM_PUBLIC_URL = raw_pub.rstrip('/')
+LLM_OPENAI_BASE = f'{LLM_PUBLIC_URL}/v1' if LLM_PUBLIC_URL.startswith('https://') else LLM_PUBLIC_URL
+LLM_SERVED_MODEL = str(_state.get('served_model') or cfg.get('alias') or cfg['model'])
+LLM_LOCAL_PORT = int(_state.get('local_port') or 11435)
+LLM_EFFECTIVE_KEY = str(cfg.get('api_key') or '')
+
+if LLM_PUBLIC_URL.startswith('https://') and Path('/content/drive/MyDrive').is_dir():
+    try:
+        (Path('/content/drive/MyDrive') / 'colab_llm_current_url.txt').write_text(
+            LLM_PUBLIC_URL + '\\n', encoding='utf-8'
+        )
+    except Exception:
+        pass
+
+print('\\n' + '=' * 72)
+print('🎉 Colab LLM OpenAI API 已就绪！')
+print(f'  OpenAI Base URL : {LLM_OPENAI_BASE}')
+print(f'  Model Name      : {LLM_SERVED_MODEL}')
+print(f'  API Key         : {LLM_EFFECTIVE_KEY}')
+print(f'  本地鉴权端口    : http://127.0.0.1:{LLM_LOCAL_PORT}/v1 (引擎：{cfg["engine"]})')
+print('-' * 72)
+if LLM_PUBLIC_URL.startswith('https://'):
+    print('🔗 本机固定反代一行热切换（先在本机启动 local_proxy.py serve --port ' + str(int(LOCAL_PROXY_PORT)) + '）：')
+    print(
+        f'   python tools/local_proxy.py set {LLM_PUBLIC_URL} '
+        f'--port {int(LOCAL_PROXY_PORT)} --config tools/.local_proxy_llm.json --api-key "{LLM_EFFECTIVE_KEY}"'
+    )
+    print(f'   客户端永久固定 Base URL：http://127.0.0.1:{int(LOCAL_PROXY_PORT)}/v1')
+    print('-' * 72)
+print('👉 下一步：运行 ③ 做内置 API 连通性与流式速度自检；长时间挂机可运行 ④ 定时监控。')
+print('🛑 用完务必在 Colab 菜单「代码执行程序 → 断开连接并删除运行时」停表止损！')
+print('=' * 72)
+""")
+
+C3_LLM = code("""#@title ③ 内置 OpenAI API 连通性自检（鉴权拦截 401 + /v1/models + 流式对话测速）
+TEST_PROMPT = "用两句话自我介绍，并说明当前模型最适合什么场景。"  #@param {type:"string"}
+#@markdown 同时通过公网 Cloudflare 隧道测试外部连通性（验证端到端公网调用）。
+TEST_PUBLIC_TUNNEL = True  #@param {type:"boolean"}
+MAX_TOKENS = 256  #@param {type:"integer"}
+
+import json, time, urllib.error, urllib.request
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+_cfg = json.loads((WORK_DIR / 'deploy_config.json').read_text(encoding='utf-8'))
+_st = json.loads((WORK_DIR / 'state.json').read_text(encoding='utf-8'))
+
+api_key = str(globals().get('LLM_EFFECTIVE_KEY') or _cfg.get('api_key') or '')
+local_port = int(globals().get('LLM_LOCAL_PORT') or _st.get('local_port') or 11435)
+served_model = str(globals().get('LLM_SERVED_MODEL') or _st.get('served_model') or _cfg.get('alias') or _cfg['model'])
+public_url = str(globals().get('LLM_PUBLIC_URL') or _st.get('public_url') or '').rstrip('/')
+local_base = f'http://127.0.0.1:{local_port}/v1'
+
+def _req(url, *, headers=None, payload=None, timeout=60):
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
+    hdrs = dict(headers or {})
+    if data is not None:
+        hdrs.setdefault('Content-Type', 'application/json')
+    req = urllib.request.Request(url, data=data, headers=hdrs, method='POST' if data is not None else 'GET')
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode('utf-8', errors='replace')
+
+# 1. 验证未带 Key 必须被 401 拦截
+if api_key:
+    unauth_code, _ = _req(f'{local_base}/models', timeout=10)
+    print(f'1) 鉴权拦截校验（无 Key 访问本地代理）：HTTP {unauth_code}', '✅ 通过' if unauth_code == 401 else '⚠️ 异常（应为 401）')
+else:
+    print('1) 鉴权拦截校验：已关闭鉴权')
+
+auth_hdrs = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+
+# 2. 验证本地 /v1/models
+code, body = _req(f'{local_base}/models', headers=auth_hdrs, timeout=15)
+if code != 200:
+    raise RuntimeError(f'本地 /v1/models 失败 (HTTP {code}): {body[:500]}')
+models_data = json.loads(body)
+model_ids = [m.get('id') for m in (models_data.get('data') or []) if isinstance(m, dict)]
+print(f'2) 本地 GET /v1/models：HTTP 200 ✅ | 模型列表：{model_ids}')
+
+# 3. 验证公网隧道 /v1/models（端到端外部访问）
+if TEST_PUBLIC_TUNNEL and public_url.startswith('https://'):
+    p_unauth, _ = _req(f'{public_url}/v1/models', timeout=20)
+    p_code, p_body = _req(f'{public_url}/v1/models', headers=auth_hdrs, timeout=20)
+    print(
+        f'3) 公网隧道校验 ({public_url}/v1/models)：'
+        f'无 Key={p_unauth} | 带 Key={p_code}',
+        '✅ 通过' if (p_code == 200 and (not api_key or p_unauth == 401)) else '⚠️ 请检查隧道日志'
+    )
+
+# 4. 流式对话测试（/v1/chat/completions）
+target_base = f'{public_url}/v1' if (TEST_PUBLIC_TUNNEL and public_url.startswith('https://')) else local_base
+print(f'\\n4) 流式对话实测 -> {target_base}/chat/completions (model={served_model})')
+print('--- 模型输出 ---')
+payload = {
+    'model': served_model,
+    'messages': [{'role': 'user', 'content': TEST_PROMPT}],
+    'max_tokens': int(MAX_TOKENS),
+    'stream': True,
+}
+req = urllib.request.Request(
+    f'{target_base}/chat/completions',
+    data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+    headers={**auth_hdrs, 'Content-Type': 'application/json'},
+    method='POST',
+)
+t0 = time.monotonic()
+ttft = None
+chunks = 0
+with urllib.request.urlopen(req, timeout=180) as resp:
+    for raw_line in resp:
+        line = raw_line.decode('utf-8', errors='replace').strip()
+        if not line.startswith('data:'):
+            continue
+        data_str = line[5:].strip()
+        if data_str == '[DONE]':
+            break
+        try:
+            obj = json.loads(data_str)
+            delta = ((obj.get('choices') or [{}])[0].get('delta') or {})
+            piece = delta.get('content') or delta.get('reasoning_content') or ''
+            if piece:
+                if ttft is None:
+                    ttft = time.monotonic() - t0
+                chunks += 1
+                print(piece, end='', flush=True)
+        except Exception:
+            pass
+total_s = time.monotonic() - t0
+print(f'\\n--- 测速结果：首字延迟 {ttft if ttft is not None else total_s:.2f}s | 总耗时 {total_s:.2f}s | 收到 {chunks} 个流式分片 ✅ ---')
+""")
+
+C4_LLM = code("""#@title ④（选用）定时监控：每 60 秒原地刷新 GPU、LLM API 状态与引擎日志
+#@markdown 默认不停止，每分钟原地刷新一次状态（有助于维持 Jupyter Kernel 活跃，减少闲置断线）。
+#@markdown ⚠️ 监控期间会持续占用 Kernel 并消耗 GPU 计算单元；如需重跑上方单元格，请先按本格左侧 ⏹ 停止（不会关闭后台 LLM 与隧道）。
+INTERVAL_SECONDS = 60  #@param {type:"integer"}
+#@markdown 最长运行分钟数：`0` 表示默认不停止；填正整数（如 `120`）可在时间到时自动停止监控。
+MAX_MINUTES = 0  #@param {type:"integer"}
+#@markdown 原地刷新输出（强烈建议开启，避免长时间累积输出导致浏览器卡死）。
+CLEAR_OUTPUT = True  #@param {type:"boolean"}
+
+import itertools, json, os, subprocess, time, urllib.request
+from pathlib import Path
+
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+WORK_DIR = Path('/content/colab_llm')
+STATE_PATH = WORK_DIR / 'state.json'
+CFG_PATH = WORK_DIR / 'deploy_config.json'
+_interval = max(5, int(INTERVAL_SECONDS))
+_max_min = max(0, int(MAX_MINUTES))
+_start = time.monotonic()
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def _render_once(tick):
+    elapsed_min = (time.monotonic() - _start) / 60.0
+    now_str = time.strftime('%Y-%m-%d %H:%M:%S %Z')
+    limit_str = '默认不停止' if _max_min == 0 else f'上限 {_max_min} 分钟'
+    if CLEAR_OUTPUT and clear_output is not None:
+        clear_output(wait=True)
+    print(f'=== ⏱ Colab LLM 定时监控｜第 {tick} 次刷新｜{now_str} ===')
+    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str}')
+    st = json.loads(STATE_PATH.read_text(encoding='utf-8')) if STATE_PATH.is_file() else {}
+    cfg = json.loads(CFG_PATH.read_text(encoding='utf-8')) if CFG_PATH.is_file() else {}
+    eng_ok = _pid_alive(st.get('engine_pid'))
+    tun_ok = _pid_alive(st.get('tunnel_pid'))
+    prx_pid = st.get('auth_proxy_pid')
+    prx_str = ('✅' if _pid_alive(prx_pid) else '❌') if prx_pid else '原生鉴权'
+    print(f"后台进程：引擎({'✅' if eng_ok else '❌'}) | 鉴权反代({prx_str}) | Cloudflare 隧道({'✅' if tun_ok else '❌'})")
+    print(f"OpenAI Base URL : {st.get('openai_base_url') or '(未就绪)'}")
+    print(f"Served Model    : {st.get('served_model') or cfg.get('alias') or cfg.get('model')}")
+
+    local_port = int(st.get('local_port') or 11435)
+    api_key = str(cfg.get('api_key') or '')
+    hdrs = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+    try:
+        t0 = time.monotonic()
+        req = urllib.request.Request(f'http://127.0.0.1:{local_port}/v1/models', headers=hdrs)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            ms = (time.monotonic() - t0) * 1000.0
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+            ids = [m.get('id') for m in (data.get('data') or []) if isinstance(m, dict)]
+            print(f'本地 API 探活    : ✅ HTTP 200 ({ms:.0f} ms) | models={ids}')
+    except Exception as exc:
+        print(f'本地 API 探活    : ❌ 失败 ({exc})')
+
+    print('\\n=== GPU 状态（nvidia-smi）===')
+    try:
+        gpu = subprocess.run(['nvidia-smi'], capture_output=True, text=True, timeout=15)
+        print((gpu.stdout or gpu.stderr).strip())
+    except Exception as e:
+        print('nvidia-smi 执行失败：', e)
+
+    eng_log = WORK_DIR / 'engine.log'
+    if eng_log.is_file():
+        print('\\n=== 引擎最新日志（engine.log 尾 15 行）===')
+        print('\\n'.join(eng_log.read_text(encoding='utf-8', errors='replace').splitlines()[-15:])[-2500:])
+
+try:
+    for _tick in itertools.count(1):
+        _t0 = time.monotonic()
+        _render_once(_tick)
+        if _max_min > 0 and (time.monotonic() - _start) >= _max_min * 60:
+            print(f'\\n⏱ 已达设定上限（{_max_min} 分钟），自动结束监控（LLM 与隧道仍在后台运行）。', flush=True)
+            break
+        _sleep_s = max(1.0, _interval - (time.monotonic() - _t0))
+        time.sleep(_sleep_s)
+except KeyboardInterrupt:
+    print('\\n⏹ 已手动停止监控（后台 LLM 与隧道仍在运行）。')
+""")
+
+C5_LLM = code("""#@title ⑤ 诊断日志 / 手动停止后台 LLM 服务
+#@markdown 勾选 `STOP_SERVICES` 后运行本格可立即停止后台引擎、鉴权反代与隧道进程（注意：彻底停表需在 Colab 菜单「断开连接并删除运行时」）。
+STOP_SERVICES = False  #@param {type:"boolean"}
+LOG_LINES = 40  #@param {type:"integer"}
+
+import json, os, signal, subprocess, time
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+STATE_PATH = WORK_DIR / 'state.json'
+st = json.loads(STATE_PATH.read_text(encoding='utf-8')) if STATE_PATH.is_file() else {}
+
+if STOP_SERVICES:
+    for k in ('tunnel_pid', 'auth_proxy_pid', 'engine_pid', 'worker_pid'):
+        pid = st.get(k)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f'🛑 已发送 SIGTERM -> {k} (PID {pid})')
+            except OSError:
+                pass
+    time.sleep(1)
+    print('✅ 后台服务已停止。若不再使用 GPU，请点击 Colab 菜单「代码执行程序 → 断开连接并删除运行时」彻底停表！\\n')
+
+print('=== GPU 状态 ===')
+print(subprocess.run(['nvidia-smi'], capture_output=True, text=True).stdout)
+print('=== state.json ===')
+print(json.dumps(st, ensure_ascii=False, indent=2))
+for fname in ('deploy.log', 'engine.log', 'tunnel.log'):
+    p = WORK_DIR / fname
+    if p.is_file():
+        print(f'\\n=== {fname} (最后 {int(LOG_LINES)} 行) ===')
+        print('\\n'.join(p.read_text(encoding='utf-8', errors='replace').splitlines()[-int(LOG_LINES):])[-3000:])
+""")
+
 NOTEBOOKS = {
     'H3_Digital_Human.ipynb': cells,
     'H3_Basic_ComfyUI.ipynb': [HEAD_BASIC, C1_BASIC, C2_BASIC, C3_BASIC, C3B_BASIC, C4_BASIC, C_WATCH_BASIC, C_DIAG_BASIC],
     'H3_Toybox.ipynb': TOYBOX,
+    'Colab_LLM_API.ipynb': [HEAD_LLM, C1_LLM, C2_LLM, C3_LLM, C4_LLM, C5_LLM],
 }
 for fname, cs in NOTEBOOKS.items():
     nb = {'cells': cs,

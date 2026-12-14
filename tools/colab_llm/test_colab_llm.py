@@ -151,6 +151,19 @@ class PresetAndSpecTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 colab_llm.resolve_deploy_spec(bad_gpu_args)
 
+    def test_colab_llm_notebook_embeds_all_presets_and_compiles(self) -> None:
+        nb_path = DIR.parent.parent / "Colab_LLM_API.ipynb"
+        self.assertTrue(nb_path.is_file(), f"Missing generated notebook: {nb_path}")
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+        self.assertGreaterEqual(len(code_cells), 5)
+        for idx, cell in enumerate(code_cells):
+            compile(cell["source"], f"Colab_LLM_API.ipynb:code{idx}", "exec")
+        c1_src = code_cells[0]["source"]
+        for preset_name in presets.PRESETS:
+            self.assertIn(f'"{preset_name}"', c1_src)
+
 
 class AuthProxyTests(unittest.TestCase):
     def test_ollama_auth_proxy_enforces_key_and_streams_sse(self) -> None:

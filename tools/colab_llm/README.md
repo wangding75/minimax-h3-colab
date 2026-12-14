@@ -75,9 +75,13 @@ python tools/colab_llm/colab_llm.py stop -s <session>
 python tools/colab_llm/colab_llm.py stop --all-llm
 ```
 
-## 在 Colab 网页 Notebook 中直接复用
+## 在 Colab 网页 Notebook 中直接使用
 
-也可直接将 `check_gpu.py` 和 `remote_deploy.py` 放到 Colab 单元格里运行：
+仓库根目录已提供由 `tools/build_notebooks.py` 生成的自包含笔记本 **[`Colab_LLM_API.ipynb`](../../Colab_LLM_API.ipynb)**：
+- 在 Google Colab 中选择 **打开笔记本 → GitHub → `wangding75/minimax-h3-colab` → `Colab_LLM_API.ipynb`** 即可直接下拉选择 6 套预设一键部署（内置前置验卡、OpenAI 鉴权 API、Cloudflare 隧道、流式自检与 60 秒定时监控）。
+- 修改 `tools/colab_llm/*.py` 后运行 `python tools/build_notebooks.py` 即可同步重建笔记本。
+
+也可在自定义 Notebook 中直接运行独立脚本：
 
 ```bash
 python check_gpu.py --expect-gpu L4 --min-disk-gb 28
