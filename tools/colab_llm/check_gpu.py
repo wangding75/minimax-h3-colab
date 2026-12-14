@@ -26,7 +26,6 @@ GPU_TIER_SPECS: dict[str, dict[str, Any]] = {
     "L4": {"min_vram_gb": 20.0, "min_cc": 8.0, "tokens": ("L4",)},
     "A100": {"min_vram_gb": 38.0, "min_cc": 8.0, "tokens": ("A100",)},
     "G4": {"min_vram_gb": 88.0, "min_cc": 8.0, "tokens": ("RTX PRO 6000", "BLACKWELL", "G4")},
-    "H100": {"min_vram_gb": 75.0, "min_cc": 9.0, "tokens": ("H100",)},
 }
 
 
@@ -273,7 +272,7 @@ def format_report(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify Colab GPU before installing/downloading LLMs")
-    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4, H100")
+    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4")
     ap.add_argument("--min-vram-gb", type=float, default=0.0, help="Minimum required VRAM in GiB")
     ap.add_argument("--min-cc", type=float, default=8.0, help="Minimum CUDA Compute Capability (default 8.0)")
     ap.add_argument("--min-disk-gb", type=float, default=0.0, help="Recommended minimum free disk in GiB")

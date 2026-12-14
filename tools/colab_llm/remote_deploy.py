@@ -776,6 +776,8 @@ def _apply_preset_defaults(args: argparse.Namespace) -> None:
         args.alias = p.get("alias", "")
     if args.ctx is None:
         args.ctx = int(p["num_ctx"])
+    if args.num_parallel is None and "num_parallel" in p:
+        args.num_parallel = int(p["num_parallel"])
     if args.temperature is None:
         args.temperature = float(p["temperature"])
     if args.repeat_penalty is None and "repeat_penalty" in p:
@@ -896,14 +898,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--listen-port", type=int, default=11435)
     ap.add_argument("--upstream-port", type=int, default=11434)
 
-    ap.add_argument("--preset", default="", help="Preset name from presets.py (e.g. code-l4, re-g4, writing-a100)")
+    ap.add_argument("--preset", default="", help="Preset name from presets.py (e.g. l4-re-code, a100-all, g4-re)")
     ap.add_argument("--engine", default="", choices=("", "ollama", "vllm", "llamacpp"))
     ap.add_argument("--model", default="", help="Model name (Ollama tag, HF repo for vLLM, or HF repo:quant for llama.cpp)")
     ap.add_argument("--alias", default="", help="Served model alias (used for Ollama Modelfile / llama.cpp)")
     ap.add_argument("--ctx", type=int, default=None, help="Context window (num_ctx / max-model-len)")
     ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama Modelfile")
     ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama Modelfile")
-    ap.add_argument("--num-parallel", type=int, default=2, help="OLLAMA_NUM_PARALLEL (default 2)")
+    ap.add_argument("--num-parallel", type=int, default=None, help="OLLAMA_NUM_PARALLEL (default from preset or 2)")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization")
     ap.add_argument("--tool-call-parser", default="", help="vLLM --tool-call-parser (e.g. hermes, mistral)")
     ap.add_argument("--quantization", default="", help="vLLM --quantization (e.g. awq, fp8)")
@@ -912,7 +914,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cf-tunnel-token", default=os.environ.get("CF_TUNNEL_TOKEN", ""), help="Optional Cloudflare Named Tunnel token")
     ap.add_argument("--drive-cache", action="store_true", help="Mount Google Drive to cache weights/binaries")
 
-    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4, H100")
+    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4")
     ap.add_argument("--min-vram-gb", type=float, default=0.0)
     ap.add_argument("--min-cc", type=float, default=8.0)
     ap.add_argument("--min-disk-gb", type=float, default=0.0)
@@ -965,6 +967,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--model (or --preset) is required")
     if args.ctx is None:
         args.ctx = 32768
+    if args.num_parallel is None:
+        args.num_parallel = 2
     if args.temperature is None:
         args.temperature = 0.2
 

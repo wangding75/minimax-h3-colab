@@ -43,18 +43,28 @@ class GpuGuardTests(unittest.TestCase):
         self.assertFalse(res_default["ok"])
         self.assertEqual(res_default["code"], "t4_downgrade")
 
-    def test_accepts_l4_a100_g4_blackwell_and_h100(self) -> None:
+    def test_accepts_l4_a100_g4_blackwell_and_rejects_h100_target(self) -> None:
         cases = [
             ("NVIDIA L4, 23034, 8.9, 580.12.01", "L4"),
             ("NVIDIA A100-SXM4-40GB, 40960, 8.0, 580.12.01", "A100"),
             ("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12.0, 580.12.01", "G4"),
-            ("NVIDIA H100 80GB HBM3, 81559, 9.0, 580.12.01", "H100"),
         ]
         for line, expected in cases:
             with self.subTest(expected=expected):
                 res = check_gpu.evaluate_gpu(self._make_probe(line), expect_gpu=expected)
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["gpu"]["tier"], expected)
+
+        # Unexpected H100 must be recognized and rejected when expecting G4 or passed as target
+        h100_probe = self._make_probe("NVIDIA H100 80GB HBM3, 81559, 9.0, 580.12.01")
+        res_mismatch = check_gpu.evaluate_gpu(h100_probe, expect_gpu="G4")
+        self.assertFalse(res_mismatch["ok"])
+        self.assertEqual(res_mismatch["code"], "gpu_tier_mismatch")
+        self.assertEqual(res_mismatch["gpu"]["tier"], "H100")
+
+        res_invalid = check_gpu.evaluate_gpu(h100_probe, expect_gpu="H100")
+        self.assertFalse(res_invalid["ok"])
+        self.assertEqual(res_invalid["code"], "invalid_expected_gpu")
 
     def test_rejects_tier_mismatch_both_directions(self) -> None:
         # Asked for G4, got L4 -> OOM risk
@@ -96,29 +106,50 @@ class GpuGuardTests(unittest.TestCase):
 
 
 class PresetAndSpecTests(unittest.TestCase):
-    def test_all_presets_are_valid(self) -> None:
-        self.assertGreaterEqual(len(presets.PRESETS), 15)
+    def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
+        self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
+        self.assertLessEqual(len(presets.PRESETS), 9)
+        self.assertEqual(len(presets.PRESETS), 6)
+
+        seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
             with self.subTest(preset=name):
-                self.assertIn(cfg["scenario"], presets.ALLOWED_SCENARIOS)
+                self.assertTrue(cfg["scenarios"])
+                for sc in cfg["scenarios"]:
+                    self.assertIn(sc, presets.ALLOWED_SCENARIOS)
                 self.assertIn(cfg["gpu"], presets.ALLOWED_GPUS)
                 self.assertIn(cfg["engine"], presets.ALLOWED_ENGINES)
                 self.assertTrue(cfg["model"])
                 self.assertGreaterEqual(int(cfg["num_ctx"]), 8192)
+                self.assertGreaterEqual(int(cfg["num_parallel"]), 1)
                 self.assertGreaterEqual(float(cfg["min_vram_gb"]), 20.0)
+                pair = (cfg["gpu"], cfg["model"])
+                self.assertNotIn(pair, seen_gpu_model, f"Duplicate (gpu, model) pair: {pair}")
+                seen_gpu_model.add(pair)
+
+        # Every (scenario, gpu) slot out of 3x3=9 must map to exactly one preset
+        for sc in presets.ALLOWED_SCENARIOS:
+            for gpu in presets.ALLOWED_GPUS:
+                matches = presets.list_presets(scenario=sc, gpu=gpu)
+                self.assertEqual(len(matches), 1, f"Expected 1 preset for ({sc}, {gpu}), got {matches}")
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()
-        args = parser.parse_args(["start", "--preset", "code-l4", "--ctx", "65536", "--temperature", "0.1"])
+        args = parser.parse_args(["start", "--preset", "l4-re-code", "--ctx", "24576", "--temperature", "0.1"])
         spec = colab_llm.resolve_deploy_spec(args)
         self.assertEqual(spec["gpu"], "L4")
         self.assertEqual(spec["engine"], "ollama")
-        self.assertEqual(spec["num_ctx"], 65536)
+        self.assertEqual(spec["num_ctx"], 24576)
+        self.assertEqual(spec["num_parallel"], 1)
         self.assertAlmostEqual(spec["temperature"], 0.1)
 
-        bad_gpu_args = parser.parse_args(["start", "--preset", "code-l4", "--gpu", "T4"])
-        with self.assertRaises(ValueError):
-            colab_llm.resolve_deploy_spec(bad_gpu_args)
+        override_par = parser.parse_args(["start", "--preset", "l4-re-code", "--num-parallel", "2"])
+        self.assertEqual(colab_llm.resolve_deploy_spec(override_par)["num_parallel"], 2)
+
+        for disallowed_gpu in ("T4", "H100"):
+            bad_gpu_args = parser.parse_args(["start", "--preset", "l4-re-code", "--gpu", disallowed_gpu])
+            with self.assertRaises(ValueError):
+                colab_llm.resolve_deploy_spec(bad_gpu_args)
 
 
 class AuthProxyTests(unittest.TestCase):
@@ -239,7 +270,7 @@ class CliSafetyFlowTests(unittest.TestCase):
             mock.patch.object(colab_llm, "run_colab", side_effect=_fake_run_colab),
             mock.patch.object(colab_llm, "verify_remote_gpu", return_value=(t4_fail, "")) as mock_verify,
         ):
-            rc = colab_llm.main(["start", "--preset", "code-l4", "-s", "llm-test-t4"])
+            rc = colab_llm.main(["start", "--preset", "l4-re-code", "-s", "llm-test-t4"])
 
         self.assertEqual(rc, 2)
         mock_verify.assert_called_once()

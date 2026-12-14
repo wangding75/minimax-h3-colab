@@ -19,16 +19,29 @@
 
 | 文件 | 作用 |
 |---|---|
-| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4` / `H100`）与三大方向 19 套常用预设 |
+| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4`）与三大场景合并去重后的 **6 套精简预设** |
 | `check_gpu.py` | 独立零依赖验卡脚本（可直接传上 Colab 或在 Notebook Cell 1 运行） |
 | `remote_deploy.py` | 远端三引擎（Ollama + 鉴权反代 / vLLM / llama.cpp）与 cloudflared 部署脚本 |
 | `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
-| `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设解析） |
+| `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设去重与全覆盖校验） |
+
+## 6 套合并精简预设（3 场景 × 3 卡型，同卡同模型已合并）
+
+| 预设名 | 适用场景 | 卡型 | 模型（默认 Ollama） | 上下文 / 并发 | 说明 |
+|---|---|---|---|---|---|
+| `l4-re-code` | `re` + `code` | `L4` | `qwen3-coder:30b` | 32K / 1 | L4 逆向 + Code 合并首选（30B-A3B MoE，强 Tool Calling） |
+| `l4-writing` | `writing` | `L4` | `qwen3:30b-a3b` | 32K / 1 | L4 中文写作与漫剧改稿首选 |
+| `a100-all` | `re` + `code` + `writing` | `A100` | `qwen3:32b` | 32K / 2 | A100 三合一主力（写作可加 `--temperature 0.75 --repeat-penalty 1.08`） |
+| `g4-re` | `re` | `G4` | `gpt-oss:120b` | 64K / 2 | G4 96GB 逆向旗舰（Tools + Thinking） |
+| `g4-code` | `code` | `G4` | `qwen3-coder-next` | 64K / 2 | G4 96GB 仓库级编程与长周期 Agent 旗舰 |
+| `g4-writing` | `writing` | `G4` | `qwen3:32b-q8_0` | 64K / 2 | G4 96GB 近无损 Q8_0 长篇设定集与高并发剧本洗稿 |
+
+> 仍支持通过 `--engine vllm|llamacpp --model ...` 临时覆盖或自定义模型。
 
 ## 常用命令（Windows PowerShell）
 
 ```powershell
-# 1. 查看全部推荐预设（可按 --scenario re|code|writing 或 --gpu L4|A100|G4 过滤）
+# 1. 查看全部 6 套精简预设（可按 --scenario re|code|writing 或 --gpu L4|A100|G4 过滤）
 python tools/colab_llm/colab_llm.py presets
 python tools/colab_llm/colab_llm.py presets --scenario re
 
@@ -39,17 +52,18 @@ python tools/colab_llm/colab_llm.py check
 python tools/colab_llm/colab_llm.py check-gpu -s llm-dev --expect-gpu L4 --stop-on-fail
 
 # 4. 一键开卡 -> 先验卡 -> 部署 -> 打印 OpenAI Base URL & API Key
-#   - Code 开发 (L4 + Qwen3-Coder 30B MoE, 32K)
-python tools/colab_llm/colab_llm.py start --preset code-l4 --retry-downgrade 1
+#   - L4 逆向/Code 合并首选 (Qwen3-Coder 30B MoE)
+python tools/colab_llm/colab_llm.py start --preset l4-re-code --retry-downgrade 1
 
-#   - 逆向旗舰 (G4 96GB + gpt-oss:120b, 64K, 2 小时自动停机兜底)
-python tools/colab_llm/colab_llm.py start --preset re-g4 --auto-stop-minutes 120
+#   - A100 三合一主力 (Qwen3:32b，挂载 Drive 缓存；写作可覆盖温度)
+python tools/colab_llm/colab_llm.py start --preset a100-all --drive-cache
+python tools/colab_llm/colab_llm.py start --preset a100-all --temperature 0.75 --repeat-penalty 1.08
 
-#   - 漫剧写作 (A100 + Qwen3:32b, 32K, 挂载 Drive 缓存)
-python tools/colab_llm/colab_llm.py start --preset writing-a100 --drive-cache
+#   - G4 96GB 逆向旗舰 (gpt-oss:120b, 64K, 2 小时自动停机兜底)
+python tools/colab_llm/colab_llm.py start --preset g4-re --auto-stop-minutes 120
 
 #   - 自定义 vLLM / llama.cpp 模型或使用固定 Cloudflare Named Tunnel Token
-python tools/colab_llm/colab_llm.py start --preset code-a100-vllm --cf-tunnel-token "<token>"
+python tools/colab_llm/colab_llm.py start --gpu G4 --engine vllm --model Qwen/Qwen3-32B --ctx 65536 --cf-tunnel-token "<token>"
 
 # 5. 查看状态 / 日志
 python tools/colab_llm/colab_llm.py status -s <session>
@@ -66,6 +80,6 @@ python tools/colab_llm/colab_llm.py stop --all-llm
 也可直接将 `check_gpu.py` 和 `remote_deploy.py` 放到 Colab 单元格里运行：
 
 ```bash
-python check_gpu.py --expect-gpu L4 --min-disk-gb 25
-python remote_deploy.py --preset code-l4 --api-key "sk-colab-your-key"
+python check_gpu.py --expect-gpu L4 --min-disk-gb 28
+python remote_deploy.py --preset l4-re-code --api-key "sk-colab-your-key"
 ```

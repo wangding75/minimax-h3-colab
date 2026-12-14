@@ -2,7 +2,7 @@
 """Local orchestrator for Google Colab multi-scenario LLM deployment via google-colab-cli 0.7.4.
 
 Workflow (GPU check FIRST):
-  1. Validate GPU tier strictly (L4 / A100 / G4 / H100 — never let typos silently open A100).
+  1. Validate GPU tier strictly (L4 / A100 / G4 — never let typos silently open A100).
   2. Check local colab-cli login & compute-unit balance.
   3. Open or reuse a Colab session, immediately upload & run `check_gpu.py`.
      - If silently downgraded to Tesla T4 or wrong tier/VRAM: IMMEDIATELY `colab stop` to avoid
@@ -15,9 +15,10 @@ Quick examples:
   python tools/colab_llm/colab_llm.py presets
   python tools/colab_llm/colab_llm.py check
   python tools/colab_llm/colab_llm.py check-gpu -s llm-dev --expect-gpu L4 --stop-on-fail
-  python tools/colab_llm/colab_llm.py start --preset code-l4
-  python tools/colab_llm/colab_llm.py start --preset re-g4 --auto-stop-minutes 120
-  python tools/colab_llm/colab_llm.py stop -s llm-code-l4-...
+  python tools/colab_llm/colab_llm.py start --preset l4-re-code
+  python tools/colab_llm/colab_llm.py start --preset a100-all --drive-cache
+  python tools/colab_llm/colab_llm.py start --preset g4-re --auto-stop-minutes 120
+  python tools/colab_llm/colab_llm.py stop -s llm-l4-re-code-...
 """
 from __future__ import annotations
 
@@ -200,12 +201,13 @@ def verify_remote_gpu(
 def resolve_deploy_spec(args: argparse.Namespace) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "preset": "",
-        "scenario": "custom",
+        "scenarios": ("custom",),
         "gpu": "L4",
         "engine": "ollama",
         "model": "",
         "alias": "",
         "num_ctx": 32768,
+        "num_parallel": 2,
         "temperature": 0.2,
         "repeat_penalty": None,
         "min_vram_gb": 0.0,
@@ -218,12 +220,13 @@ def resolve_deploy_spec(args: argparse.Namespace) -> dict[str, Any]:
         spec.update(
             {
                 "preset": p["name"],
-                "scenario": p["scenario"],
+                "scenarios": tuple(p["scenarios"]),
                 "gpu": p["gpu"],
                 "engine": p["engine"],
                 "model": p["model"],
                 "alias": p.get("alias", ""),
                 "num_ctx": int(p["num_ctx"]),
+                "num_parallel": int(p.get("num_parallel", 2)),
                 "temperature": float(p["temperature"]),
                 "repeat_penalty": p.get("repeat_penalty"),
                 "min_vram_gb": float(p.get("min_vram_gb", 0.0)),
@@ -243,6 +246,8 @@ def resolve_deploy_spec(args: argparse.Namespace) -> dict[str, Any]:
         spec["alias"] = str(args.alias).strip()
     if getattr(args, "ctx", None) is not None:
         spec["num_ctx"] = int(args.ctx)
+    if getattr(args, "num_parallel", None) is not None:
+        spec["num_parallel"] = int(args.num_parallel)
     if getattr(args, "temperature", None) is not None:
         spec["temperature"] = float(args.temperature)
     if getattr(args, "repeat_penalty", None) is not None:
@@ -339,12 +344,13 @@ def cmd_presets(args: argparse.Namespace) -> int:
     if not rows:
         print("没有匹配的预设。")
         return 0
-    print(f"{'预设名':<22} {'方向':<8} {'卡型':<5} {'引擎':<9} {'上下文':<7} {'温度':<5} {'模型'}")
-    print("-" * 96)
+    print(f"{'预设名':<14} {'适用场景':<18} {'卡型':<5} {'引擎':<8} {'上下文':<7} {'并发':<4} {'温度':<5} {'模型'}")
+    print("-" * 98)
     for r in rows:
+        sc_str = "+".join(r["scenarios"])
         print(
-            f"{r['name']:<22} {r['scenario']:<8} {r['gpu']:<5} {r['engine']:<9} "
-            f"{r['num_ctx']:<7} {r['temperature']:<5} {r['model']}"
+            f"{r['name']:<14} {sc_str:<18} {r['gpu']:<5} {r['engine']:<8} "
+            f"{r['num_ctx']:<7} {r.get('num_parallel', 2):<4} {r['temperature']:<5} {r['model']}"
         )
         print(f"    └─ {r['description']}")
     return 0
@@ -527,7 +533,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "ctx": spec["num_ctx"],
             "temperature": spec["temperature"],
             "repeat_penalty": spec["repeat_penalty"],
-            "num_parallel": args.num_parallel,
+            "num_parallel": spec["num_parallel"],
             "gpu_memory_utilization": args.gpu_memory_utilization,
             "tool_call_parser": spec["tool_call_parser"],
             "quantization": spec["quantization"],
@@ -741,7 +747,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_gpu = sub.add_parser("check-gpu", help="对指定 Colab 会话执行前置验卡（防静默降级 T4）")
     p_gpu.add_argument("-s", "--session", required=True, help="Colab session 名称")
-    p_gpu.add_argument("--expect-gpu", default="", help="期望卡型：L4 / A100 / G4 / H100")
+    p_gpu.add_argument("--expect-gpu", default="", help="期望卡型：L4 / A100 / G4")
     p_gpu.add_argument("--min-vram-gb", type=float, default=0.0)
     p_gpu.add_argument("--min-cc", type=float, default=8.0)
     p_gpu.add_argument("--min-disk-gb", type=float, default=0.0)
@@ -751,15 +757,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpu.set_defaults(func=cmd_check_gpu)
 
     p_st = sub.add_parser("start", help="开卡 -> 强制先验卡 -> 部署 LLM 引擎 -> 暴露 OpenAI 接口")
-    p_st.add_argument("--preset", default="", help="预设名（如 code-l4 / re-g4 / writing-a100，见 presets）")
-    p_st.add_argument("--gpu", default="", help="覆盖卡型：L4 / A100 / G4 / H100")
+    p_st.add_argument("--preset", default="", help="预设名（共 6 套：l4-re-code / l4-writing / a100-all / g4-re / g4-code / g4-writing）")
+    p_st.add_argument("--gpu", default="", help="覆盖卡型：L4 / A100 / G4")
     p_st.add_argument("--engine", default="", choices=("", *preset_mod.ALLOWED_ENGINES))
     p_st.add_argument("--model", default="", help="覆盖模型名")
     p_st.add_argument("--alias", default="", help="服务暴露模型别名")
     p_st.add_argument("--ctx", type=int, default=None, help="上下文长度 num_ctx / max-model-len")
     p_st.add_argument("--temperature", type=float, default=None, help="默认温度（逆向/Code 0.1-0.3，写作 0.7-0.85）")
     p_st.add_argument("--repeat-penalty", type=float, default=None, help="Ollama repeat_penalty")
-    p_st.add_argument("--num-parallel", type=int, default=2, help="Ollama 并发度")
+    p_st.add_argument("--num-parallel", type=int, default=None, help="Ollama 并发度（留空按预设：L4=1, A100/G4=2）")
     p_st.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM 显存占用上限")
     p_st.add_argument("--tool-call-parser", default="", help="vLLM tool-call-parser")
     p_st.add_argument("--quantization", default="", help="vLLM quantization (awq/fp8)")
