@@ -259,6 +259,78 @@ class AuthProxyTests(unittest.TestCase):
             upstream.server_close()
 
 
+class CompactLogTests(unittest.TestCase):
+    def test_clean_log_line_strips_ansi_and_braille_spinners(self) -> None:
+        raw = "\x1b[2K\x1b[1Gverifying sha256 digest ⠏   pulling manifest\r\n"
+        self.assertEqual(remote_deploy.clean_log_line(raw), "verifying sha256 digest pulling manifest")
+
+    def test_ollama_pull_model_compresses_progress_stream(self) -> None:
+        import tempfile
+
+        total = 20 * 1024 ** 3  # 20 GiB
+
+        class _MockPullServer(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                n = int(self.headers.get("Content-Length") or "0")
+                self.rfile.read(n)
+                events = [{"status": "pulling manifest"}]
+                # 100 noisy progress updates for large blob + 20 updates for tiny blob
+                for i in range(1, 101):
+                    events.append(
+                        {
+                            "status": "pulling 3291abe70f16",
+                            "digest": "sha256:3291abe70f16aaaa",
+                            "total": total,
+                            "completed": int(total * i / 100),
+                        }
+                    )
+                for b in (100, 300, 488, 488):
+                    events.append(
+                        {
+                            "status": "pulling afdf5c7585b3",
+                            "digest": "sha256:afdf5c7585b3bbbb",
+                            "total": 488,
+                            "completed": b,
+                        }
+                    )
+                # 30 duplicate verifying lines
+                for _ in range(30):
+                    events.append({"status": "verifying sha256 digest"})
+                events.append({"status": "writing manifest"})
+                events.append({"status": "success"})
+
+                body = ("\n".join(json.dumps(e) for e in events) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockPullServer)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                st = remote_deploy.DeployState(Path(td), echo_stdout=False)
+                remote_deploy._ollama_pull_model("qwen3:32b", st, base_url=f"http://127.0.0.1:{port}")
+                lines = st.deploy_log.read_text(encoding="utf-8").splitlines()
+            # 137 raw events must compress to ~15 concise lines
+            self.assertLessEqual(len(lines), 18, lines)
+            self.assertEqual(sum("verifying sha256 digest" in l for l in lines), 1)
+            self.assertEqual(sum("afdf5c7585b3" in l for l in lines), 1)
+            self.assertTrue(any("100%" in l and "3291abe70f16" in l for l in lines))
+            self.assertTrue(any("success" in l for l in lines))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class CliSafetyFlowTests(unittest.TestCase):
     def test_start_immediately_stops_session_on_t4_downgrade(self) -> None:
         calls: list[tuple] = []

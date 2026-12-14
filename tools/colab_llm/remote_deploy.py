@@ -58,6 +58,15 @@ HOP_BY_HOP = frozenset(
     }
 )
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+BRAILLE_SPINNER_RE = re.compile(r"[\u2800-\u28ff]+")
+
+
+def clean_log_line(raw: str) -> str:
+    text = ANSI_ESCAPE_RE.sub("", str(raw or "")).replace("\r", "")
+    text = BRAILLE_SPINNER_RE.sub(" ", text)
+    text = re.sub(r"[ \t]{2,}", " ", text).strip()
+    return text
 
 
 def mask_secret(value: str) -> str:
@@ -332,9 +341,11 @@ def _run_logged(
     assert proc.stdout is not None
     t0 = time.monotonic()
     last_lines: list[str] = []
+    last_written = ""
     for raw_line in proc.stdout:
-        line = raw_line.rstrip()
-        if line:
+        line = clean_log_line(raw_line)
+        if line and line != last_written:
+            last_written = line
             last_lines.append(line)
             if len(last_lines) > 30:
                 last_lines.pop(0)
@@ -347,6 +358,100 @@ def _run_logged(
     if rc != 0:
         tail = "\n".join(last_lines[-12:])
         raise RuntimeError(f"Command failed (exit {rc}): {cmd}\n{tail}")
+
+
+def _ollama_pull_model(
+    model: str,
+    state: DeployState,
+    *,
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: int = 1800,
+) -> None:
+    """Pull an Ollama model via /api/pull NDJSON with compact, spinner-free progress logs."""
+    payload = json.dumps({"model": model, "stream": True}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/pull",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    t_start = time.monotonic()
+    last_status = ""
+    layer_bucket: dict[str, int] = {}
+    layer_start: dict[str, tuple[float, int]] = {}
+    layer_last_log: dict[str, float] = {}
+    saw_success = False
+
+    with opener.open(req, timeout=timeout) as resp:
+        for raw_line in resp:
+            if (time.monotonic() - t_start) > timeout:
+                raise TimeoutError(f"ollama pull {model} timed out after {timeout}s")
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                evt = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if evt.get("error"):
+                raise RuntimeError(f"ollama pull {model} 失败：{evt['error']}")
+
+            status = str(evt.get("status") or "").strip()
+            total = int(evt.get("total") or 0)
+            completed = int(evt.get("completed") or 0)
+            digest = str(evt.get("digest") or "")
+
+            if total > 0 and digest:
+                short = digest.split(":", 1)[-1][:12]
+                pct = min(100, int(completed * 100 // total))
+                now = time.monotonic()
+                if short not in layer_start:
+                    layer_start[short] = (now, completed)
+                    layer_bucket[short] = -1
+                    layer_last_log[short] = 0.0
+
+                # Skip intermediate spam for tiny metadata blobs (<10 MB); log only once at 100%
+                if total < 10 * 1024 * 1024:
+                    if pct >= 100 and layer_bucket[short] < 100:
+                        layer_bucket[short] = 100
+                        size_str = (
+                            f"{total / (1024 ** 2):.1f} MB"
+                            if total >= 1024 * 1024
+                            else f"{total / 1024:.1f} KB" if total >= 1024 else f"{total} B"
+                        )
+                        state.log(f"拉取完成 {short} ({size_str})")
+                    continue
+
+                bucket = (pct // 10) * 10
+                prev_bucket = layer_bucket[short]
+                time_since = now - layer_last_log[short]
+                should_log = (
+                    (bucket >= 10 and bucket > prev_bucket)
+                    or (pct >= 100 and prev_bucket < 100)
+                    or (prev_bucket < 0 and completed > 0)
+                    or (time_since >= 15.0 and pct < 100)
+                )
+                if should_log:
+                    t0_l, c0_l = layer_start[short]
+                    dt = max(0.1, now - t0_l)
+                    mb_s = max(0.0, (completed - c0_l) / (1024 ** 2) / dt)
+                    done_gb = completed / (1024 ** 3)
+                    tot_gb = total / (1024 ** 3)
+                    speed_part = f", {mb_s:.0f} MB/s" if mb_s >= 1.0 else ""
+                    state.log(f"拉取 {short}: {pct:3d}% ({done_gb:.1f}/{tot_gb:.1f} GB{speed_part})")
+                    layer_bucket[short] = max(prev_bucket, bucket if pct < 100 else 100)
+                    layer_last_log[short] = now
+                continue
+
+            if status and status != last_status:
+                last_status = status
+                if status == "success":
+                    saw_success = True
+                state.log(f"ollama pull: {status}")
+
+    if not saw_success:
+        raise RuntimeError(f"ollama pull {model} 未收到 success 状态，请检查网络或磁盘空间")
 
 
 def _mount_drive_if_requested(enabled: bool, state: DeployState) -> Path | None:
@@ -543,8 +648,8 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     )
 
     state.save(stage="pulling_model")
-    state.log(f"拉取 Ollama 模型：{args.model}（首次可能需数分钟）...")
-    _run_logged(["ollama", "pull", args.model], state, env=env, timeout=1800)
+    state.log(f"拉取 Ollama 模型：{args.model}（首次可能需数分钟，按每 10% 精简输出进度）...")
+    _ollama_pull_model(args.model, state, timeout=1800)
 
     served_model = args.alias or "my-llm"
     modelfile_lines = [
