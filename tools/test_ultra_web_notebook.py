@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Verification tests for MiniMax_H3_Ultra_Web.ipynb (A100 80GB full BF16 + Basic features)."""
+"""Verification tests for MiniMax_H3_Ultra_Web.ipynb (G4 96GB / H100 80GB full BF16 + Basic features)."""
 from __future__ import annotations
 
 import ast
@@ -57,7 +57,7 @@ class UltraWebNotebookTests(unittest.TestCase):
         _exec_defs_from_source(cls.code_cells[5], cls.ns)
 
     def test_notebook_structure_metadata_and_clean_compile(self) -> None:
-        self.assertEqual(self.nb["metadata"]["colab"]["gpuType"], "A100")
+        self.assertEqual(self.nb["metadata"]["colab"]["gpuType"], "G4")
         self.assertEqual(len(self.nb["cells"]), 9)
         self.assertEqual(len(self.code_cells), 8)
         with warnings.catch_warnings(record=True) as caught:
@@ -96,23 +96,25 @@ class UltraWebNotebookTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile_args("low_vram")
 
-        # Valid A100 80GB and H100 80GB with driver >= 580
+        # Valid G4 (RTX PRO 6000 96GB) and H100 80GB with driver >= 580
         self.assertEqual(
-            check_gpu("NVIDIA A100-SXM4-80GB, 81920, 8.0, 580.65.06"),
-            ("NVIDIA A100-SXM4-80GB", 81920, "8.0", "580.65.06"),
+            check_gpu("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12.0, 580.65.06"),
+            ("NVIDIA RTX PRO 6000 Blackwell Server Edition", 97887, "12.0", "580.65.06"),
         )
         self.assertEqual(
             check_gpu("NVIDIA H100 80GB HBM3, 81559, 9.0, 590.12"),
             ("NVIDIA H100 80GB HBM3", 81559, "9.0", "590.12"),
         )
 
-        # Reject L4 (24GB), T4 (CC 7.5), and old driver (< 580)
+        # Reject Colab A100 40GB, L4 (24GB), T4 (CC 7.5), and old driver (< 580)
+        with self.assertRaisesRegex(RuntimeError, "A100 仅 40GB"):
+            check_gpu("NVIDIA A100-SXM4-40GB, 40960, 8.0, 580.65.06")
         with self.assertRaisesRegex(RuntimeError, "70 GiB"):
             check_gpu("NVIDIA L4, 23034, 8.9, 580.65.06")
         with self.assertRaisesRegex(RuntimeError, "70 GiB"):
             check_gpu("Tesla T4, 15360, 7.5, 580.65.06")
         with self.assertRaisesRegex(RuntimeError, "CUDA 13"):
-            check_gpu("NVIDIA A100-SXM4-80GB, 81920, 8.0, 550.90.07")
+            check_gpu("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12.0, 550.90.07")
 
     def test_tunnel_settings_and_rate_limit_detection(self) -> None:
         normalize_hostname = self.ns["normalize_hostname"]

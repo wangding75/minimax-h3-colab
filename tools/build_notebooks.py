@@ -4,7 +4,7 @@
   H3_Digital_Human.ipynb   數字人：基礎＋工作流＋上傳照片／貼提示詞／生成
   H3_Toybox.ipynb          Toybox 網頁前端
   Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 6 套合併精簡預設＋強制驗卡＋鑑權隧道）
-  MiniMax_H3_Ultra_Web.ipynb  A100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖＋Basic 全部整合功能
+  MiniMax_H3_Ultra_Web.ipynb  G4 96GB / H100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖＋Basic 全部整合功能
 筆記本是產物，要改請改這支再重新產生。"""
 import json, io, os
 
@@ -1487,12 +1487,12 @@ for fname in ('deploy.log', 'engine.log', 'tunnel.log'):
         print('\\n'.join(p.read_text(encoding='utf-8', errors='replace').splitlines()[-int(LOG_LINES):])[-3000:])
 """)
 
-# ---------------------------------------------------------------- MiniMax-H3 Ultra Web（A100 80GB 全 BF16 影片＋生圖＋Basic 整合版）
-HEAD_ULTRA_WEB = md("""# MiniMax-H3 Ultra Web｜A100 80GB 全 BF16 视频＋生图满血版（Colab）
+# ---------------------------------------------------------------- MiniMax-H3 Ultra Web（G4 96GB / H100 80GB 全 BF16 影片＋生圖＋Basic 整合版）
+HEAD_ULTRA_WEB = md("""# MiniMax-H3 Ultra Web｜G4 96GB / H100 80GB 全 BF16 视频＋生图满血版（Colab）
 
-在 Google Colab **A100 80GB + High-RAM** 上运行原生 **ComfyUI（v0.48.0 固定版本）**、**MiniMax-H3 官方高精度视频权重（BF16 主模型 + INT8 文本编码器 + FP16 Video VAE + 8 步 Turbo LoRA）** 与 **方案 A：PrunaAI P-H3-Image 全 BF16 生图/多图编辑套件**，并完整移植 `H3_Basic_ComfyUI` 的实用能力：同端口 **OpenAI 兼容生图 API**、**`H3_API_KEY` 全站公网鉴权**、**Google Drive 产物直存与模型缓存**、**Colab 代理工作流 404 修复**、**Cloudflare Tunnel（Named / Quick + 本机固定反代）** 与 **60 秒实时状态监控**。
+在 Google Colab **G4 GPU（RTX PRO 6000 Blackwell 96GB，首选）或 H100 GPU（80GB）+ 高 RAM** 上运行原生 **ComfyUI（v0.48.0 固定版本）**、**MiniMax-H3 官方高精度视频权重（BF16 主模型 + INT8 文本编码器 + FP16 Video VAE + 8 步 Turbo LoRA）** 与 **方案 A：PrunaAI P-H3-Image 全 BF16 生图/多图编辑套件**，并完整移植 `H3_Basic_ComfyUI` 的实用能力：同端口 **OpenAI 兼容生图 API**、**`H3_API_KEY` 全站公网鉴权**、**Google Drive 产物直存与模型缓存**、**Colab 代理工作流 404 修复**、**Cloudflare Tunnel（Named / Quick + 本机固定反代）** 与 **60 秒实时状态监控**。
 
-> 硬件门槛：单 GPU、至少 **70 GiB 显存**、Compute Capability ≥ 8、NVIDIA 驱动 ≥ 580（CUDA 13）。首次准备视频＋方案 A 全 BF16 生图共约 **85.5 GiB** 权重（建议 `/content` 至少 **106 GiB** 可用空间；小显存 L4 请改用 `H3_Basic_ComfyUI.ipynb`）。
+> **运行时选择（重要）**：请选 **`G4 GPU`（96 GB 显存，推荐）** 或 **`H100 GPU`（80 GB 显存）** 并开启 **高 RAM**。**不要选 Colab 的 `A100 GPU`**——Colab 默认分配的是 **40 GB 版 A100**，不满足本脚本 ≥ **70 GiB** 显存要求（同时需 Compute Capability ≥ 8、NVIDIA 驱动 ≥ 580）。首次准备视频＋方案 A 全 BF16 生图共约 **85.5 GiB** 权重（建议 `/content` 至少 **106 GiB** 可用空间；小显存 L4 请改用 `H3_Basic_ComfyUI.ipynb`）。
 
 | 步骤 | 做什么 | 备注 |
 |---|---|---|
@@ -1522,7 +1522,7 @@ HEAD_ULTRA_WEB = md("""# MiniMax-H3 Ultra Web｜A100 80GB 全 BF16 视频＋生�
 
 C1_ULTRA_WEB = code("#@title ① 选显存策略与生图开关 → 验卡、查磁盘、装固定版 ComfyUI 与 Basic 扩展\nFIX_SRC = " + repr(fix_src) + "\nIMAGE_API_SRC = " + repr(image_api_src) + """
 VRAM_PROFILE = "balanced"  # @param ["balanced", "high_vram"]
-#@markdown 🖼 **方案 A：全 BF16 满血生图（推荐配 A100，+15.5 GiB）**：复用官方 BF16 主模型，挂 `PrunaAI/P-H3-Image-Comfy` 全 BF16 LoRA + Text Encoder + VAE，同时启用网页生图工作流与同端口 OpenAI 生图/多图编辑 API。
+#@markdown 🖼 **方案 A：全 BF16 满血生图（推荐配 G4 96GB / H100 80GB，+15.5 GiB）**：复用官方 BF16 主模型，挂 `PrunaAI/P-H3-Image-Comfy` 全 BF16 LoRA + Text Encoder + VAE，同时启用网页生图工作流与同端口 OpenAI 生图/多图编辑 API。
 INSTALL_IMAGE = True  # @param {type:"boolean"}
 #@markdown ✨ **可选：BF16 Prompt Upsampler（+18.0 GiB）**：勾选后生图工作流默认启用自动扩写短提示词；不勾选则直接将提示词发给生图模型（省 18 GiB 空间）。
 INSTALL_IMAGE_UPSAMPLER = False  # @param {type:"boolean"}
@@ -1598,7 +1598,7 @@ def check_gpu(gpu_line):
     name, vram, capability, driver = (part.strip() for part in gpu_line.rsplit(',', 3))
     if int(vram) < 70 * 1024 or int(capability.split('.')[0]) < 8:
         raise RuntimeError(
-            f'{name} 不满足 Ultra Web 要求：需至少 70 GiB 显存的 Ampere 或更新 GPU（推荐 A100 80GB）。小显存请使用 H3_Basic_ComfyUI.ipynb。'
+            f'{name} 不满足 Ultra Web 要求：需至少 70 GiB 显存的 Ampere 或更新 GPU（推荐 Colab 选 G4 96GB 或 H100 80GB；Colab 的 A100 仅 40GB 不够用）。小显存请使用 H3_Basic_ComfyUI.ipynb。'
         )
     if int(driver.split('.')[0]) < 580:
         raise RuntimeError(
@@ -1675,7 +1675,7 @@ try:
         if line.strip()
     ]
 except (OSError, subprocess.SubprocessError) as error:
-    raise RuntimeError('未检测到 GPU。请在 Colab 选择 A100 80GB 运行时。') from error
+    raise RuntimeError('未检测到 GPU。请在 Colab 选择 G4（96GB，推荐）或 H100（80GB）+ 高 RAM 运行时。') from error
 if len(gpu_lines) != 1:
     raise RuntimeError('该 notebook 只支持单 GPU 运行时。')
 gpu_name, gpu_mib, gpu_cap, gpu_drv = check_gpu(gpu_lines[0])
@@ -2228,7 +2228,7 @@ if 'tun' in globals() and tun is not None and tun.poll() is None:
     stop_process(tun)
 
 if resolved_mode == 'quick' and not (os.environ.get('H3_API_KEY') or str(globals().get('effective_key') or '').strip()):
-    print('⚠️ 警告：当前为临时公网链接且未设置 H3_API_KEY，拿到链接的人都能使用你的 A100！建议先在第 ④ 格或 Secrets 设置 H3_API_KEY。', flush=True)
+    print('⚠️ 警告：当前为临时公网链接且未设置 H3_API_KEY，拿到链接的人都能使用你的 GPU！建议先在第 ④ 格或 Secrets 设置 H3_API_KEY。', flush=True)
 
 tun = start_tunnel(binary, resolved_mode, token)
 del token
@@ -2388,7 +2388,7 @@ if STOP_SERVICES:
     if 'server' in globals() and server is not None and 'stop_process' in globals():
         stop_process(server)
         print('🛑 已停止 ComfyUI')
-    print('✅ 后台服务已停止。若不再使用 A100，请务必在 Colab 菜单「断开连接并删除运行时」彻底停表！\\n')
+    print('✅ 后台服务已停止。若不再使用 GPU，请务必在 Colab 菜单「断开连接并删除运行时」彻底停表！\\n')
 
 print('=== GPU 状态 ===')
 print(subprocess.run(['nvidia-smi'], capture_output=True, text=True).stdout)
@@ -2425,7 +2425,7 @@ NOTEBOOKS = {
     ],
 }
 GPU_TYPES = {
-    'MiniMax_H3_Ultra_Web.ipynb': 'A100',
+    'MiniMax_H3_Ultra_Web.ipynb': 'G4',
 }
 for fname, cs in NOTEBOOKS.items():
     nb = {'cells': cs,
