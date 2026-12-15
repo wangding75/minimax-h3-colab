@@ -465,6 +465,57 @@ def _ollama_pull_model(
         raise RuntimeError(f"ollama pull {model} 未收到 success 状态，请检查网络或磁盘空间")
 
 
+def _ollama_warmup_model(
+    model: str,
+    state: DeployState,
+    *,
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: int = 300,
+) -> None:
+    """Pre-load model + full KV cache into GPU VRAM locally (prevents first-call Cloudflare 524)."""
+    state.save(stage="warming_up_gpu")
+    state.log(f"预热模型到显存：{model}（避免首次公网调用触发 Cloudflare 524 超时）...")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    payload = json.dumps(
+        {
+            "model": model,
+            "prompt": "hi",
+            "stream": False,
+            "keep_alive": "60m",
+            "options": {"num_predict": 1},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            resp.read()
+        dt = time.monotonic() - t0
+        gpu_note = ""
+        try:
+            with opener.open(f"{base_url.rstrip('/')}/api/ps", timeout=10) as ps_resp:
+                ps_data = json.loads(ps_resp.read().decode("utf-8", errors="replace"))
+            for m in ps_data.get("models") or []:
+                size = int(m.get("size") or 0)
+                vram = int(m.get("size_vram") or 0)
+                if size > 0:
+                    pct = round(vram * 100.0 / size, 1)
+                    gpu_note = f" | 显存占用 {vram / (1024 ** 3):.1f} GiB ({pct:.0f}% GPU)"
+                    if pct < 99.0:
+                        gpu_note += " ⚠️ 部分层落到 CPU，可适当调小 num_ctx"
+                    break
+        except Exception:
+            pass
+        state.log(f"✅ 模型预热完成（耗时 {dt:.1f}s{gpu_note}），首次外部调用将秒出！")
+    except Exception as exc:
+        state.log(f"⚠️ 模型预热失败（不影响启动，首次调用会冷加载）：{exc}")
+
+
 def _mount_drive_if_requested(enabled: bool, state: DeployState) -> Path | None:
     if not enabled:
         return None
@@ -629,7 +680,8 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
             "OLLAMA_ORIGINS": "*",
             "OLLAMA_FLASH_ATTENTION": "1",
             "OLLAMA_KV_CACHE_TYPE": "q8_0",
-            "OLLAMA_KEEP_ALIVE": "30m",
+            "OLLAMA_KEEP_ALIVE": "60m",
+            "OLLAMA_MAX_LOADED_MODELS": "1",
             "OLLAMA_NUM_PARALLEL": str(args.num_parallel),
         }
     )
@@ -673,8 +725,9 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     mf_path = state.work_dir / "Modelfile"
     mf_path.write_text("\n".join(modelfile_lines) + "\n", encoding="utf-8")
     state.save(stage="creating_alias")
-    state.log(f"创建长上下文衍生模型 {served_model} (num_ctx={args.ctx}, temp={args.temperature})...")
+    state.log(f"创建长上下文衍生模型 {served_model} (num_ctx={args.ctx}, parallel={args.num_parallel}, temp={args.temperature})...")
     _run_logged(["ollama", "create", served_model, "-f", str(mf_path)], state, env=env, timeout=300)
+    _ollama_warmup_model(served_model, state)
 
     expose_port = 11434
     proxy_pid: int | None = None
@@ -863,6 +916,10 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         str(int(args.ctx)),
         "-np",
         str(num_par),
+        "-b",
+        "2048",
+        "-ub",
+        "512",
         "-fa",
         "on",
         "--cache-type-k",
@@ -1045,7 +1102,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctx", type=int, default=None, help="Context window (num_ctx / max-model-len)")
     ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama Modelfile")
     ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama Modelfile")
-    ap.add_argument("--num-parallel", type=int, default=None, help="OLLAMA_NUM_PARALLEL (default from preset or 2)")
+    ap.add_argument("--num-parallel", type=int, default=None, help="OLLAMA_NUM_PARALLEL (default from preset or 1)")
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization")
     ap.add_argument("--tool-call-parser", default="", help="vLLM --tool-call-parser (e.g. hermes, mistral)")
     ap.add_argument("--quantization", default="", help="vLLM --quantization (e.g. awq, fp8)")
@@ -1108,7 +1165,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.ctx is None:
         args.ctx = 32768
     if args.num_parallel is None:
-        args.num_parallel = 2
+        args.num_parallel = 1
     if args.temperature is None:
         args.temperature = 0.2
 

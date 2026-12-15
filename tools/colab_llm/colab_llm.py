@@ -207,7 +207,7 @@ def resolve_deploy_spec(args: argparse.Namespace) -> dict[str, Any]:
         "model": "",
         "alias": "",
         "num_ctx": 32768,
-        "num_parallel": 2,
+        "num_parallel": 1,
         "temperature": 0.2,
         "repeat_penalty": None,
         "min_vram_gb": 0.0,
@@ -226,7 +226,7 @@ def resolve_deploy_spec(args: argparse.Namespace) -> dict[str, Any]:
                 "model": p["model"],
                 "alias": p.get("alias", ""),
                 "num_ctx": int(p["num_ctx"]),
-                "num_parallel": int(p.get("num_parallel", 2)),
+                "num_parallel": int(p.get("num_parallel", 1)),
                 "temperature": float(p["temperature"]),
                 "repeat_penalty": p.get("repeat_penalty"),
                 "min_vram_gb": float(p.get("min_vram_gb", 0.0)),
@@ -765,7 +765,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--ctx", type=int, default=None, help="上下文长度 num_ctx / max-model-len")
     p_st.add_argument("--temperature", type=float, default=None, help="默认温度（逆向/Code 0.1-0.3，写作 0.7-0.85）")
     p_st.add_argument("--repeat-penalty", type=float, default=None, help="Ollama repeat_penalty")
-    p_st.add_argument("--num-parallel", type=int, default=None, help="Ollama 并发度（留空按预设：L4=1, A100/G4=2）")
+    p_st.add_argument("--num-parallel", type=int, default=None, help="Ollama 并发度（默认 1，把显存全让给最大上下文）")
     p_st.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM 显存占用上限")
     p_st.add_argument("--tool-call-parser", default="", help="vLLM tool-call-parser")
     p_st.add_argument("--quantization", default="", help="vLLM quantization (awq/fp8)")

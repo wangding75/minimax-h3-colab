@@ -957,19 +957,19 @@ HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 ·
 
 > 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。
 
-### 9 套精选预设（6 套常规合并 + 3 套非千问去审查 `abliterated` 版）
+### 9 套满血预设（全系 1 并发 + 吃满显存最大上下文，6 套常规 + 3 套非千问去审查版）
 
 | 预设名 | 适用场景 | 卡型 | 引擎 | 模型 | 上下文 / 并发 | 默认温度 | 说明 |
 |---|---|---|---|---|---|---:|---|
-| `l4-re-code` | 逆向 + Code | `L4` | ollama | `qwen3-coder:30b` | 32K / 1 | 0.15 | 30B-A3B MoE，极速吐字 + 强 MCP / IDE Tool Calling |
-| `l4-writing` | 中文写作 / 漫剧 | `L4` | ollama | `qwen3:30b-a3b` | 32K / 1 | 0.75 | 30B-A3B MoE，中文文采/对白多样性与速度兼得 |
-| `a100-all` | 逆向 + Code + 写作 | `A100` | ollama | `qwen3:32b` | 32K / 2 | 0.20 | 32B Dense 三合一主力（写作可覆盖温度 `0.75` + 重复惩罚 `1.08`） |
-| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K 上下文 |
-| `g4-re` | 逆向分析 | `G4` | ollama | `gpt-oss:120b` | 64K / 2 | 0.15 | 96GB 单卡逆向旗舰（OpenAI 原版，Tools + 三档思考） |
-| `g4-gpt-oss-unc` | 逆向分析 | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 32K / 1 | 0.15 | **去审查逆向天花板**：120B 分片 GGUF (~88 GB)，自动走 `llama.cpp` 原生直拉 |
-| `g4-deepseek-unc` | 逆向 + Code | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 64K / 2 | 0.20 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座非千问，~42.5 GB） |
-| `g4-code` | Code 开发 | `G4` | ollama | `qwen3-coder-next` | 64K / 2 | 0.15 | 96GB 仓库级编程与长周期自主 Agent 旗舰 |
-| `g4-writing` | 中文写作 / 漫剧 | `G4` | ollama | `qwen3:32b-q8_0` | 64K / 2 | 0.75 | 96GB 近无损 Q8_0 Dense 32B + 64K 设定集高并发洗稿 |
+| `l4-re-code` | 逆向 + Code | `L4` | ollama | `qwen3-coder:30b` | 48K / 1 | 0.15 | 30B-A3B MoE，单并发拉满 48K 全显存 + 强 Tool Calling |
+| `l4-writing` | 中文写作 / 漫剧 | `L4` | ollama | `qwen3:30b-a3b` | 40K / 1 | 0.75 | 30B-A3B MoE，单并发拉满原生 40K 上下文 |
+| `a100-all` | 逆向 + Code + 写作 | `A100` | ollama | `qwen3:32b` | 96K / 1 | 0.20 | 32B Dense 三合一主力，单并发拉满 96K 上下文 |
+| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K |
+| `g4-re` | 逆向分析 | `G4` | ollama | `gpt-oss:120b` | 128K / 1 | 0.15 | 96GB 单卡逆向旗舰（OpenAI 原版），拉满原生 128K + 三档思考 |
+| `g4-gpt-oss-unc` | 逆向分析 | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | 0.15 | **去审查逆向天花板**：120B 分片 GGUF 走 `llama.cpp`，拉满原生 128K |
+| `g4-deepseek-unc` | 逆向 + Code | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | 0.20 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座），拉满原生 128K |
+| `g4-code` | Code 开发 | `G4` | ollama | `qwen3-coder-next` | 256K / 1 | 0.15 | 96GB 仓库级编程旗舰，拉满原生 256K 上下文 |
+| `g4-writing` | 中文写作 / 漫剧 | `G4` | ollama | `qwen3:32b-q8_0` | 128K / 1 | 0.75 | 96GB 近无损 Q8_0 Dense 32B，拉满 128K 整季剧本设定集 |
 
 ### 执行步骤
 

@@ -39,22 +39,22 @@ GPU_TIERS: dict[str, dict[str, Any]] = {
 }
 
 # Up to 9 curated presets across L4 / A100 / G4 (unique GPU+model pairs):
-#   - 6 merged base presets covering all 3x3 (scenario x GPU) slots
-#   - 3 uncensored/abliterated non-Qwen presets (Gemma 4 31B, GPT-OSS 120B, DeepSeek-R1 Llama 70B)
+#   - All presets tuned to num_parallel=1 + maximum safe 100%-GPU context with Q8_0 KV Cache
+#   - 6 merged base presets + 3 uncensored/abliterated non-Qwen presets
 PRESETS: dict[str, dict[str, Any]] = {
-    # ------------------------------------------------------------------ L4 (22.5 GB)
+    # ------------------------------------------------------------------ L4 (22.5 GiB)
     "l4-re-code": {
         "scenarios": ("re", "code"),
         "gpu": "L4",
         "engine": "ollama",
         "model": "qwen3-coder:30b",
         "alias": "l4-re-code",
-        "num_ctx": 32768,
+        "num_ctx": 49152,
         "num_parallel": 1,
         "temperature": 0.15,
         "min_vram_gb": 20.0,
         "min_disk_gb": 28.0,
-        "description": "L4 逆向 + Code 合并首选：Qwen3-Coder 30B-A3B MoE，极速吐字 + 强 MCP/IDE Tool Calling",
+        "description": "L4 逆向 + Code 合并首选：Qwen3-Coder 30B-A3B MoE，单并发拉满 48K 上下文（~20.7/22.5 GiB 全显存）",
     },
     "l4-writing": {
         "scenarios": ("writing",),
@@ -62,27 +62,27 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "ollama",
         "model": "qwen3:30b-a3b",
         "alias": "l4-writing",
-        "num_ctx": 32768,
+        "num_ctx": 40960,
         "num_parallel": 1,
         "temperature": 0.75,
         "repeat_penalty": 1.08,
         "min_vram_gb": 20.0,
         "min_disk_gb": 28.0,
-        "description": "L4 写作首选：Qwen3 30B-A3B MoE，中文文采/对白多样性与生成速度兼得",
+        "description": "L4 写作首选：Qwen3 30B-A3B MoE，单并发拉满原生 40K 上下文（~20.3/22.5 GiB 全显存）",
     },
-    # ------------------------------------------------------------------ A100 (40 GB)
+    # ------------------------------------------------------------------ A100 (40.0 GiB)
     "a100-all": {
         "scenarios": ("re", "code", "writing"),
         "gpu": "A100",
         "engine": "ollama",
         "model": "qwen3:32b",
         "alias": "a100-all",
-        "num_ctx": 32768,
-        "num_parallel": 2,
+        "num_ctx": 98304,
+        "num_parallel": 1,
         "temperature": 0.2,
         "min_vram_gb": 38.0,
         "min_disk_gb": 35.0,
-        "description": "A100 逆向 + Code + 写作三合一主力：Qwen3 32B Dense（写作可加 --temperature 0.75 --repeat-penalty 1.08）",
+        "description": "A100 三合一主力：Qwen3 32B Dense，单并发拉满 96K 上下文（~34.1/40 GiB；写作可加 --temperature 0.75）",
     },
     "a100-gemma4-unc": {
         "scenarios": ("re", "code", "writing"),
@@ -95,21 +95,21 @@ PRESETS: dict[str, dict[str, Any]] = {
         "temperature": 0.3,
         "min_vram_gb": 38.0,
         "min_disk_gb": 30.0,
-        "description": "A100 去审查全能（非千问）：Google Gemma 4 31B Dense (~18.7 GB)，单并发拉满原生 256K 上下文（G4 可改 :Q8_0）",
+        "description": "A100 去审查全能（非千问）：Google Gemma 4 31B Dense (~18.7 GB)，单并发拉满原生 256K 上下文（~31/40 GiB）",
     },
-    # ------------------------------------------------------------------ G4 (96 GB Blackwell)
+    # ------------------------------------------------------------------ G4 (95.6 GiB Blackwell)
     "g4-re": {
         "scenarios": ("re",),
         "gpu": "G4",
         "engine": "ollama",
         "model": "gpt-oss:120b",
         "alias": "g4-re",
-        "num_ctx": 65536,
-        "num_parallel": 2,
+        "num_ctx": 131072,
+        "num_parallel": 1,
         "temperature": 0.15,
         "min_vram_gb": 88.0,
         "min_disk_gb": 85.0,
-        "description": "G4 96GB 逆向旗舰：OpenAI GPT-OSS 120B 原版，Tools + 原生三档思考，专啃重度混淆与内核",
+        "description": "G4 96GB 逆向旗舰：OpenAI GPT-OSS 120B 原版，单并发拉满原生 128K 上下文 + 三档思考",
     },
     "g4-gpt-oss-unc": {
         "scenarios": ("re",),
@@ -117,12 +117,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "llamacpp",
         "model": "mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M",
         "alias": "g4-gpt-oss-unc",
-        "num_ctx": 32768,
+        "num_ctx": 131072,
         "num_parallel": 1,
         "temperature": 0.15,
         "min_vram_gb": 88.0,
         "min_disk_gb": 105.0,
-        "description": "G4 96GB 去审查逆向天花板：GPT-OSS 120B abliterated (~88 GB 分片 GGUF，自动走 llama.cpp 原生直拉 + 三档思考)",
+        "description": "G4 96GB 去审查逆向天花板：GPT-OSS 120B (~88 GB 分片走 llama.cpp)，单并发拉满原生 128K 上下文",
     },
     "g4-deepseek-unc": {
         "scenarios": ("re", "code"),
@@ -130,12 +130,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "ollama",
         "model": "hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M",
         "alias": "g4-deepseek-unc",
-        "num_ctx": 65536,
-        "num_parallel": 2,
+        "num_ctx": 131072,
+        "num_parallel": 1,
         "temperature": 0.2,
         "min_vram_gb": 88.0,
         "min_disk_gb": 55.0,
-        "description": "G4 96GB 去审查深度推理（Llama 3.3 底座非千问）：DeepSeek-R1 70B imatrix (~42.5 GB)，长链推理强",
+        "description": "G4 96GB 去审查深度推理（Llama 3.3 底座非千问）：DeepSeek-R1 70B，单并发拉满原生 128K 上下文",
     },
     "g4-code": {
         "scenarios": ("code",),
@@ -143,12 +143,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "ollama",
         "model": "qwen3-coder-next",
         "alias": "g4-code",
-        "num_ctx": 65536,
-        "num_parallel": 2,
+        "num_ctx": 262144,
+        "num_parallel": 1,
         "temperature": 0.15,
         "min_vram_gb": 88.0,
         "min_disk_gb": 70.0,
-        "description": "G4 96GB Code 旗舰：Qwen3-Coder-Next 80B-A3B，仓库级编程与长周期自主 Agent",
+        "description": "G4 96GB Code 旗舰：Qwen3-Coder-Next 80B-A3B，单并发拉满原生 256K 仓库级上下文",
     },
     "g4-writing": {
         "scenarios": ("writing",),
@@ -156,13 +156,13 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "ollama",
         "model": "qwen3:32b-q8_0",
         "alias": "g4-writing",
-        "num_ctx": 65536,
-        "num_parallel": 2,
+        "num_ctx": 131072,
+        "num_parallel": 1,
         "temperature": 0.75,
         "repeat_penalty": 1.08,
         "min_vram_gb": 88.0,
         "min_disk_gb": 50.0,
-        "description": "G4 96GB 写作旗舰：近无损 Q8_0 Dense 32B + 64K 长篇设定集高并发洗稿",
+        "description": "G4 96GB 写作旗舰：近无损 Q8_0 Dense 32B，单并发拉满 128K 整季剧本设定集",
     },
 }
 
