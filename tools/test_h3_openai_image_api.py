@@ -719,6 +719,80 @@ class AiohttpIntegrationTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_gpu_guard_middleware_queues_when_busy_and_unloads_ollama(self) -> None:
+        import aiohttp
+        from aiohttp import web
+
+        async def _run() -> None:
+            readings = iter([82, 65, 10])
+            unloaded_urls: list[str] = []
+
+            def _fake_probe() -> dict[str, int]:
+                try:
+                    val = next(readings)
+                except StopIteration:
+                    val = 10
+                return {"util_pct": val, "vram_used_mib": 24000, "vram_total_mib": 81920}
+
+            def _fake_unload(url: str) -> int:
+                unloaded_urls.append(url)
+                return 1
+
+            old_env = {
+                k: os.environ.get(k)
+                for k in (
+                    "H3_GPU_GUARD_ENABLED",
+                    "H3_GPU_UTIL_THRESHOLD",
+                    "H3_GPU_GUARD_POLL_SECONDS",
+                    "H3_GPU_GUARD_MAX_WAIT_SECONDS",
+                    "H3_GPU_GUARD_UNLOAD_OLLAMA",
+                )
+            }
+            os.environ["H3_GPU_GUARD_ENABLED"] = "1"
+            os.environ["H3_GPU_UTIL_THRESHOLD"] = "25"
+            os.environ["H3_GPU_GUARD_POLL_SECONDS"] = "0.05"
+            os.environ["H3_GPU_GUARD_MAX_WAIT_SECONDS"] = "5"
+            os.environ["H3_GPU_GUARD_UNLOAD_OLLAMA"] = "1"
+
+            app = web.Application(
+                middlewares=[
+                    api.create_gpu_guard_middleware(
+                        gpu_probe_fn=_fake_probe,
+                        unload_ollama_fn=_fake_unload,
+                    )
+                ]
+            )
+
+            async def _prompt(req: web.Request) -> web.Response:
+                return web.json_response({"prompt_id": "ok-queued"})
+
+            app.router.add_post("/prompt", _prompt)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+
+            try:
+                async with aiohttp.ClientSession(trust_env=False) as client:
+                    async with client.post(
+                        f"http://127.0.0.1:{port}/prompt", json={"prompt": {}}
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        body = await r.json()
+                        self.assertEqual(body["prompt_id"], "ok-queued")
+                self.assertEqual(len(unloaded_urls), 1)
+                self.assertEqual(api._GPU_GUARD_STATUS["last_gpu_util"], 10)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+                await runner.cleanup()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

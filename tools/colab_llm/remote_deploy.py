@@ -123,12 +123,62 @@ def check_auth_headers(headers: Any, expected_key: str) -> bool:
     return False
 
 
+def _ensure_comfy_handoff(comfy_url: str, ollama_port: int = 11434, max_wait_sec: float = 600.0) -> None:
+    """When co-hosting Ollama + ComfyUI on one 80G/96G GPU:
+    If Ollama currently has no model loaded in VRAM (meaning H3 ran and unloaded it),
+    wait for any active ComfyUI video/image job to finish, then ask ComfyUI /free
+    to release cached BF16 weights before Ollama loads the LLM.
+    """
+    base = str(comfy_url or "").strip().rstrip("/")
+    if not base:
+        return
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # Fast path: if Ollama already holds a loaded model in VRAM, skip ComfyUI check entirely
+    try:
+        with opener.open(f"http://127.0.0.1:{ollama_port}/api/ps", timeout=2) as resp:
+            ps_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if ps_data.get("models"):
+            return
+    except Exception:
+        return
+
+    deadline = time.monotonic() + max_wait_sec
+    while time.monotonic() < deadline:
+        try:
+            with opener.open(f"{base}/queue", timeout=3) as resp:
+                q = json.loads(resp.read().decode("utf-8", errors="replace"))
+            running = len(q.get("queue_running") or [])
+            pending = len(q.get("queue_pending") or [])
+            if running == 0 and pending == 0:
+                break
+            time.sleep(3.0)
+        except Exception:
+            # ComfyUI not up yet -> nothing to wait for
+            return
+
+    try:
+        payload = json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/free",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req, timeout=15) as resp:
+            resp.read()
+        time.sleep(1.0)
+    except Exception:
+        pass
+
+
 def create_auth_proxy_server(
     listen_host: str,
     listen_port: int,
     upstream_host: str,
     upstream_port: int,
     api_key: str,
+    *,
+    comfy_handoff_url: str = "",
 ) -> http.server.ThreadingHTTPServer:
     """Create a zero-dependency streaming HTTP/1.1 reverse proxy enforcing API key auth."""
 
@@ -170,6 +220,14 @@ def create_auth_proxy_server(
                     },
                 )
                 return
+
+            if (
+                comfy_handoff_url
+                and self.command.upper() == "POST"
+                and self.path.split("?", 1)[0].rstrip("/")
+                in ("/v1/chat/completions", "/v1/completions", "/api/chat", "/api/generate")
+            ):
+                _ensure_comfy_handoff(comfy_handoff_url, ollama_port=upstream_port)
 
             body: bytes | None = None
             raw_len = self.headers.get("Content-Length")
@@ -673,6 +731,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     if isinstance(old_proxy, int):
         stop_pid(old_proxy)
 
+    keep_alive = str(getattr(args, "keep_alive", "") or "60m").strip() or "60m"
     env = dict(os.environ)
     env.update(
         {
@@ -680,7 +739,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
             "OLLAMA_ORIGINS": "*",
             "OLLAMA_FLASH_ATTENTION": "1",
             "OLLAMA_KV_CACHE_TYPE": "q8_0",
-            "OLLAMA_KEEP_ALIVE": "60m",
+            "OLLAMA_KEEP_ALIVE": keep_alive,
             "OLLAMA_MAX_LOADED_MODELS": "1",
             "OLLAMA_NUM_PARALLEL": str(args.num_parallel),
         }
@@ -718,6 +777,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     modelfile_lines = [
         f"FROM {args.model}",
         f"PARAMETER num_ctx {int(args.ctx)}",
+        "PARAMETER num_predict -1",
         f"PARAMETER temperature {float(args.temperature)}",
     ]
     if args.repeat_penalty is not None:
@@ -725,28 +785,39 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     mf_path = state.work_dir / "Modelfile"
     mf_path.write_text("\n".join(modelfile_lines) + "\n", encoding="utf-8")
     state.save(stage="creating_alias")
-    state.log(f"创建长上下文衍生模型 {served_model} (num_ctx={args.ctx}, parallel={args.num_parallel}, temp={args.temperature})...")
+    state.log(
+        f"创建满血上下文衍生模型 {served_model} (num_ctx={args.ctx}, num_predict=-1, parallel={args.num_parallel}, temp={args.temperature})..."
+    )
     _run_logged(["ollama", "create", served_model, "-f", str(mf_path)], state, env=env, timeout=300)
-    _ollama_warmup_model(served_model, state)
+    if not getattr(args, "skip_warmup", False):
+        _ollama_warmup_model(served_model, state)
 
     expose_port = 11434
     proxy_pid: int | None = None
-    if args.api_key:
+    comfy_handoff = str(getattr(args, "comfy_handoff_url", "") or "").strip()
+    if args.api_key or comfy_handoff:
         expose_port = 11435
         state.save(stage="starting_auth_proxy")
-        state.log(f"启动内置 Bearer 鉴权反代 127.0.0.1:{expose_port} -> 127.0.0.1:11434 ...")
+        state.log(
+            f"启动内置 Bearer 鉴权反代 127.0.0.1:{expose_port} -> 127.0.0.1:11434"
+            + (f" (含 ComfyUI 双向显存接力：{comfy_handoff})" if comfy_handoff else "")
+            + " ..."
+        )
         proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
         proxy_env = dict(os.environ, LLM_API_KEY=args.api_key)
+        proxy_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--auth-proxy",
+            "--listen-port",
+            str(expose_port),
+            "--upstream-port",
+            "11434",
+        ]
+        if comfy_handoff:
+            proxy_cmd.extend(["--comfy-handoff-url", comfy_handoff])
         proxy_proc = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                "--auth-proxy",
-                "--listen-port",
-                str(expose_port),
-                "--upstream-port",
-                "11434",
-            ],
+            proxy_cmd,
             env=proxy_env,
             stdin=subprocess.DEVNULL,
             stdout=proxy_log,
@@ -914,6 +985,8 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         "999",
         "-c",
         str(int(args.ctx)),
+        "-n",
+        "-1",
         "-np",
         str(num_par),
         "-b",
@@ -1094,6 +1167,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--listen-host", default="127.0.0.1")
     ap.add_argument("--listen-port", type=int, default=11435)
     ap.add_argument("--upstream-port", type=int, default=11434)
+    ap.add_argument("--comfy-handoff-url", default="", help="Optional local ComfyUI URL for two-way VRAM handoff")
+    ap.add_argument("--keep-alive", default="60m", help="OLLAMA_KEEP_ALIVE duration (default 60m)")
+    ap.add_argument("--skip-warmup", action="store_true", help="Skip immediate VRAM pre-warmup after ollama create")
 
     ap.add_argument("--preset", default="", help="Preset name from presets.py (e.g. l4-re-code, a100-all, g4-re)")
     ap.add_argument("--engine", default="", choices=("", "ollama", "vllm", "llamacpp"))
@@ -1135,10 +1211,12 @@ def main(argv: list[str] | None = None) -> int:
             "127.0.0.1",
             args.upstream_port,
             args.api_key,
+            comfy_handoff_url=args.comfy_handoff_url,
         )
         print(
             f"[auth_proxy] Listening on http://{args.listen_host}:{args.listen_port} "
-            f"-> 127.0.0.1:{args.upstream_port} (auth={'on' if args.api_key else 'off'})",
+            f"-> 127.0.0.1:{args.upstream_port} (auth={'on' if args.api_key else 'off'}, "
+            f"comfy_handoff={args.comfy_handoff_url or 'off'})",
             flush=True,
         )
         srv.serve_forever()

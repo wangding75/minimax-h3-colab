@@ -19,25 +19,31 @@
 
 | 文件 | 作用 |
 |---|---|
-| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4`）与三大场景 **9 套精选预设**（含 3 套非千问去审查版） |
+| `presets.py` | 显卡阶梯规格（`L4` / `A100 40G&80G` / `G4`）与 15 套满血 1 并发预设（含 A100 80G 逆向/Code 70B/72B/80B/120B 去审查旗舰） |
 | `check_gpu.py` | 独立零依赖验卡脚本（可直接传上 Colab 或在 Notebook Cell 1 运行） |
 | `remote_deploy.py` | 远端三引擎（Ollama + 鉴权反代 / vLLM / llama.cpp）与 cloudflared 部署脚本 |
 | `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
 | `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设去重与全覆盖校验） |
 
-## 9 套满血预设（全系 1 并发 + 吃满显存最大上下文，6 套常规 + 3 套非千问去审查版）
+## 15 套满血预设（全系 1 并发 + 吃满显存最大上下文，含 A100 80G 去审查逆向/Code 旗舰）
 
-| 预设名 | 适用场景 | 卡型 | 引擎 | 模型 | 上下文 / 并发 | 说明 |
+| 预设名 | 适用场景 | 卡型（显存） | 引擎 | 模型 | 上下文 / 并发 | 说明 |
 |---|---|---|---|---|---|---|
-| `l4-re-code` | `re` + `code` | `L4` | ollama | `qwen3-coder:30b` | 48K / 1 | L4 逆向 + Code 首选，单并发拉满 48K 全显存 |
-| `l4-writing` | `writing` | `L4` | ollama | `qwen3:30b-a3b` | 40K / 1 | L4 中文写作首选，单并发拉满原生 40K |
-| `a100-all` | `re` + `code` + `writing` | `A100` | ollama | `qwen3:32b` | 96K / 1 | A100 三合一主力，单并发拉满 96K |
-| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K |
-| `g4-re` | `re` | `G4` | ollama | `gpt-oss:120b` | 128K / 1 | G4 96GB 逆向旗舰（OpenAI 原版），拉满原生 128K |
-| `g4-gpt-oss-unc` | `re` | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | **去审查逆向天花板**：120B 分片 GGUF 走 `llama.cpp`，拉满原生 128K |
-| `g4-deepseek-unc` | `re` + `code` | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座），拉满原生 128K |
-| `g4-code` | `code` | `G4` | ollama | `qwen3-coder-next` | 256K / 1 | G4 96GB 仓库级编程旗舰，拉满原生 256K |
-| `g4-writing` | `writing` | `G4` | ollama | `qwen3:32b-q8_0` | 128K / 1 | G4 96GB 近无损 Q8_0 Dense 32B，拉满 128K |
+| `l4-re-code` | `re` + `code` | `L4` (20G) | ollama | `qwen3-coder:30b` | 48K / 1 | L4 逆向 + Code 首选 |
+| `l4-writing` | `writing` | `L4` (20G) | ollama | `qwen3:30b-a3b` | 40K / 1 | L4 中文写作首选 |
+| `a100-all` | `re` + `code` + `writing` | `A100` (38G) | ollama | `qwen3:32b` | 96K / 1 | A100 40G/80G 常规三合一 |
+| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` (38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | 去审查 Gemma 4 31B（Q4 轻量高速版 ~18.7 GB） |
+| `a100-gemma4-unc-q8` | `re` + `code` + `writing` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / 1 | **80G 去审查 Gemma 4 31B（Q8_0 近无损版 ~32.7 GB）** |
+| `a100-80g-coder-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_M` | 256K / 1 | **80G 去审查编程+逆向旗舰**：80B-A3B (~48.6 GB) |
+| `a100-80g-devstral-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-i1-GGUF:Q8_0` | 256K / 1 | **80G 非千问去审查工程**：Mistral Devstral Q8_0 (~25.2 GB) |
+| `a100-80g-kimi-dev-72b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 72B 去审查代码/逆向专精**：Kimi-Dev 72B (~47.5 GB) |
+| `a100-80g-deepseek-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问深度逆向**：DeepSeek-R1 Llama 70B (~42.5 GB) |
+| `a100-80g-llama-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问 Tool Calling**：Llama 3.3 70B (~42.5 GB) |
+| `a100-80g-gpt-oss-unc` | `re` | `A100 80G` (74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:IQ4_XS` | 128K / 1 | **80G 120B 去审查逆向天花板**：GPT-OSS 120B IQ4_XS (~67.1 GB) |
+| `g4-re` | `re` | `G4` (88G) | ollama | `gpt-oss:120b` | 128K / 1 | G4 96GB OpenAI 原版 GPT-OSS 120B |
+| `g4-gpt-oss-unc` | `re` | `G4` (88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | G4 96GB 去审查 GPT-OSS 120B Q4_K_M (~88 GB) |
+| `g4-code` | `code` | `G4` (88G) | ollama | `qwen3-coder-next` | 256K / 1 | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B |
+| `g4-writing` | `writing` | `G4` (88G) | ollama | `qwen3:32b-q8_0` | 128K / 1 | G4 96GB 近无损 Q8_0 Dense 32B |
 
 > 仍支持通过 `--engine vllm|llamacpp --model ...` 临时覆盖或自定义模型。
 

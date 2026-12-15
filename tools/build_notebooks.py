@@ -3,8 +3,9 @@
   H3_Basic_ComfyUI.ipynb   基礎：ComfyUI＋H3 模型組＋OpenAI 生圖 API
   H3_Digital_Human.ipynb   數字人：基礎＋工作流＋上傳照片／貼提示詞／生成
   H3_Toybox.ipynb          Toybox 網頁前端
-  Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 共 9 套預設，含 3 套非千問去審查版＋強制驗卡＋鑑權隧道）
-  MiniMax_H3_Ultra_Web.ipynb  G4 96GB / H100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖＋Basic 全部整合功能
+  Colab_LLM_API.ipynb             多場景 LLM OpenAI API（L4/A100 40G&80G/G4 滿血預設＋強制驗卡＋鑑權隧道）
+  MiniMax_H3_Ultra_Web.ipynb      G4 96GB / H100 80GB / A100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖
+  Colab_A100_80G_LLM_H3_Ultra.ipynb  A100 80G / G4 96G 二合一滿血工作站：去審查逆向/Code LLM API ＋ H3 Ultra 全 BF16（GPU 利用率排隊＋雙向顯存接力）
 筆記本是產物，要改請改這支再重新產生。"""
 import json, io, os
 
@@ -21,11 +22,21 @@ _sys.path.insert(0, os.path.join(ROOT, 'tools', 'colab_llm'))
 import presets as _llm_preset_mod
 _sc_zh = {'re': '逆向', 'code': 'Code', 'writing': '写作'}
 _llm_preset_options = [
-    f"{k} | {v['gpu']} | {v['model']} ({'+'.join(_sc_zh.get(s, s) for s in v['scenarios'])})"
+    f"{k} | {v['gpu']}{'(80G)' if v['gpu'] == 'A100' and float(v.get('min_vram_gb', 0)) >= 70 else ''} | {v['model']} ({'+'.join(_sc_zh.get(s, s) for s in v['scenarios'])})"
     for k, v in _llm_preset_mod.PRESETS.items()
 ]
 _llm_preset_default = _llm_preset_options[0]
 _llm_preset_param_json = json.dumps(_llm_preset_options, ensure_ascii=False)
+_llm_80g_preset_options = [
+    f"{k} | {v['gpu']}{'(80G)' if v['gpu'] == 'A100' and float(v.get('min_vram_gb', 0)) >= 70 else ''} | {v['model']} ({'+'.join(_sc_zh.get(s, s) for s in v['scenarios'])})"
+    for k, v in _llm_preset_mod.PRESETS.items()
+    if v['gpu'] in ('A100', 'G4')
+]
+_llm_80g_preset_default = next(
+    (opt for opt in _llm_80g_preset_options if opt.startswith('a100-gemma4-unc-q8 |')),
+    _llm_80g_preset_options[0],
+)
+_llm_80g_preset_param_json = json.dumps(_llm_80g_preset_options, ensure_ascii=False)
 ui_wf = io.open('workflows/H3_digital_human.json', encoding='utf-8').read()
 sample_prompt = api['7']['inputs']['prompt']
 api['7']['inputs']['prompt'] = ''
@@ -951,25 +962,31 @@ print(open('/content/toybox.log', encoding='utf-8', errors='ignore').read()[-200
 ]
 
 # ------------------------------------------------------------------ Colab_LLM_API.ipynb
-HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 9 套精选预设）
+HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 满血性能版）
 
-在 Google Colab（`L4` / `A100` / `G4`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），内置 **前置验卡防 T4 静默降级**、**全引擎 Bearer / X-API-Key 鉴权** 与 **Cloudflare 隧道**。
+在 Google Colab（`L4` / `A100 40G & 80G` / `G4 96G`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），全系默认 **1 并发 + 吃满显存最大上下文 + 无上限单轮输出（`num_predict=-1`）+ 自动显存预热**。
 
-> 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。
+> 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。如需 **A100 80G 同机同时部署 LLM + MiniMax-H3 Ultra 视频/生图**，请改开同仓库的 **`Colab_A100_80G_LLM_H3_Ultra.ipynb`**。
 
-### 9 套满血预设（全系 1 并发 + 吃满显存最大上下文，6 套常规 + 3 套非千问去审查版）
+### 满血预设清单（全系 1 并发 + Q8_0 KV Cache + FlashAttention）
 
-| 预设名 | 适用场景 | 卡型 | 引擎 | 模型 | 上下文 / 并发 | 默认温度 | 说明 |
-|---|---|---|---|---|---|---:|---|
-| `l4-re-code` | 逆向 + Code | `L4` | ollama | `qwen3-coder:30b` | 48K / 1 | 0.15 | 30B-A3B MoE，单并发拉满 48K 全显存 + 强 Tool Calling |
-| `l4-writing` | 中文写作 / 漫剧 | `L4` | ollama | `qwen3:30b-a3b` | 40K / 1 | 0.75 | 30B-A3B MoE，单并发拉满原生 40K 上下文 |
-| `a100-all` | 逆向 + Code + 写作 | `A100` | ollama | `qwen3:32b` | 96K / 1 | 0.20 | 32B Dense 三合一主力，单并发拉满 96K 上下文 |
-| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K |
-| `g4-re` | 逆向分析 | `G4` | ollama | `gpt-oss:120b` | 128K / 1 | 0.15 | 96GB 单卡逆向旗舰（OpenAI 原版），拉满原生 128K + 三档思考 |
-| `g4-gpt-oss-unc` | 逆向分析 | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | 0.15 | **去审查逆向天花板**：120B 分片 GGUF 走 `llama.cpp`，拉满原生 128K |
-| `g4-deepseek-unc` | 逆向 + Code | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | 0.20 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座），拉满原生 128K |
-| `g4-code` | Code 开发 | `G4` | ollama | `qwen3-coder-next` | 256K / 1 | 0.15 | 96GB 仓库级编程旗舰，拉满原生 256K 上下文 |
-| `g4-writing` | 中文写作 / 漫剧 | `G4` | ollama | `qwen3:32b-q8_0` | 128K / 1 | 0.75 | 96GB 近无损 Q8_0 Dense 32B，拉满 128K 整季剧本设定集 |
+| 预设名 | 适用场景 | 卡型（显存要求） | 引擎 | 模型 | 上下文 / 并发 | 说明 |
+|---|---|---|---|---|---|---|
+| `l4-re-code` | 逆向 + Code | `L4` (≥20G) | ollama | `qwen3-coder:30b` | 48K / 1 | L4 30B-A3B MoE，强 MCP / IDE Tool Calling |
+| `l4-writing` | 写作 / 漫剧 | `L4` (≥20G) | ollama | `qwen3:30b-a3b` | 40K / 1 | L4 中文写作首选，原生 40K |
+| `a100-all` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `qwen3:32b` | 96K / 1 | A100 40G/80G 常规三合一 |
+| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | **去审查 Gemma 4 31B（Q4 轻量版 ~18.7 GB）**，40G/80G 通用 |
+| `a100-gemma4-unc-q8` | 逆向 + Code + 写作 | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / 1 | **去审查 Gemma 4 31B（Q8_0 近无损版 ~32.7 GB）**，80G 满血 |
+| `a100-80g-coder-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_M` | 256K / 1 | **80G 去审查编程+逆向旗舰**：80B-A3B 仓库级 Agent (~48.6 GB) |
+| `a100-80g-devstral-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-i1-GGUF:Q8_0` | 256K / 1 | **80G 非千问去审查工程主力**：Mistral Devstral Q8_0 近无损 (~25.2 GB) |
+| `a100-80g-kimi-dev-72b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 72B 去审查代码/逆向专精**：Moonshot Kimi-Dev 72B (~47.5 GB) |
+| `a100-80g-deepseek-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问深度逆向推理**：DeepSeek-R1 Llama 70B (~42.5 GB) |
+| `a100-80g-llama-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问稳定 Tool Calling**：Meta Llama 3.3 70B (~42.5 GB) |
+| `a100-80g-gpt-oss-unc` | 逆向分析 | `A100 80G` (≥74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:IQ4_XS` | 128K / 1 | **80G 120B 去审查逆向天花板**：OpenAI GPT-OSS 120B IQ4_XS (~67.1 GB) |
+| `g4-re` | 逆向分析 | `G4` (≥88G) | ollama | `gpt-oss:120b` | 128K / 1 | G4 96GB OpenAI 原版 GPT-OSS 120B |
+| `g4-gpt-oss-unc` | 逆向分析 | `G4` (≥88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | G4 96GB 去审查 GPT-OSS 120B Q4_K_M (~88 GB) |
+| `g4-code` | Code 开发 | `G4` (≥88G) | ollama | `qwen3-coder-next` | 256K / 1 | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B |
+| `g4-writing` | 写作 / 漫剧 | `G4` (≥88G) | ollama | `qwen3:32b-q8_0` | 128K / 1 | G4 96GB 近无损 Q8_0 Dense 32B |
 
 ### 执行步骤
 
@@ -2070,6 +2087,11 @@ API_KEY = ""  # @param {type:"string"}
 ALLOW_PUBLIC_VIEW_OUTPUT = False  # @param {type:"boolean"}
 #@markdown **强制回传 base64（建议 DramaClaw 勾选）**：生图 API 直接返回 `b64_json`；取消则按请求 `response_format` 返回 `url` 或 `b64_json`。
 RETURN_B64 = True  # @param {type:"boolean"}
+#@markdown **同机共存 GPU 排队守卫（与 LLM 同机部署时开启）**：提交视频/生图任务时先检查 GPU 利用率，高于阈值自动排队等待，空闲后自动卸载 Ollama 显存防止 OOM。
+ENABLE_GPU_BUSY_QUEUE = False  # @param {type:"boolean"}
+GPU_UTIL_THRESHOLD = 25  # @param {type:"integer"}
+GPU_WAIT_MAX_SECONDS = 600  # @param {type:"integer"}
+AUTO_UNLOAD_OLLAMA = True  # @param {type:"boolean"}
 
 required_weights = selected_weights(INSTALL_IMAGE, INSTALL_IMAGE_UPSAMPLER)
 missing_files = [name for name, (_, _, size) in required_weights.items() if not complete_weight(name, size)]
@@ -2119,6 +2141,11 @@ env = dict(
     H3_IMAGE_PREFIX='image/UltraWeb-API',
     H3_IMAGE_FORCE_B64='1' if RETURN_B64 else '0',
     H3_ALLOW_PUBLIC_VIEW_OUTPUT='1' if ALLOW_PUBLIC_VIEW_OUTPUT else '0',
+    H3_GPU_GUARD_ENABLED='1' if ENABLE_GPU_BUSY_QUEUE else '0',
+    H3_GPU_UTIL_THRESHOLD=str(int(GPU_UTIL_THRESHOLD)),
+    H3_GPU_GUARD_MAX_WAIT_SECONDS=str(int(GPU_WAIT_MAX_SECONDS)),
+    H3_GPU_GUARD_UNLOAD_OLLAMA='1' if AUTO_UNLOAD_OLLAMA else '0',
+    H3_GPU_GUARD_OLLAMA_URL='http://127.0.0.1:11434',
 )
 if effective_key:
     env['H3_API_KEY'] = effective_key
@@ -2499,6 +2526,497 @@ if _tlog.is_file():
     print('\\n'.join(_tlines[-int(LOG_LINES):])[-2000:])
 """)
 
+# ---------------------------------------------------------------- A100 80G / G4 96G 二合一工作站（满血 LLM API + MiniMax-H3 Ultra 全 BF16）
+HEAD_DUAL_80G = md("""# A100 80G / G4 96G 满血二合一工作站｜去审查逆向/Code LLM API ＋ MiniMax-H3 Ultra 全 BF16
+
+在一台 **Google Colab A100 80GB（Google AI Ultra）** 或 **G4 96GB / H100 80GB** 上同时部署两套满血服务（**按方案 1：GPU 利用率检查排队 + 双向显存接力，零降质、零 OOM、只扣一份算力！**）：
+
+1. **MiniMax-H3 Ultra 全 BF16 视频＋生图（端口 `8188` → 本机固定反代 `8189`）**
+   - 官方全 BF16 主模型 + INT8 文本编码器 + FP16 Video VAE + 8 步 Turbo LoRA + 方案 A 全 BF16 生图/多图编辑 API。
+   - **内置 GPU 利用率排队守卫（默认开启）**：提交视频/生图任务（`/prompt`、`/v1/images/*`）前自动检测 `nvidia-smi` 利用率；高于阈值（默认 `25%`，即 LLM 正在推理）就自动排队等待；空闲后自动向 Ollama 发 `keep_alive=0` 释放 LLM 显存，把完整 **80 GiB** 交给 H3 Ultra BF16！
+2. **满血去审查逆向 / Code LLM API（端口 `11435` → 本机固定反代 `8191`）**
+   - 下拉直接提供 **Gemma 4 31B（Q4 轻量 & Q8_0 近无损双选）**、**Kimi-Dev 72B**、**DeepSeek-R1 Llama 70B**、**Llama 3.3 70B**、**Qwen3-Coder-Next 80B**、**Devstral 24B Q8_0**、**GPT-OSS 120B** 等全部 80G+ 去审查旗舰。
+   - 全系 **1 并发 + 128K~256K 原生满血上下文 + 无上限单轮输出（`num_predict=-1`）+ 反向 ComfyUI `/free` 显存接力**（在 H3 跑完后，下一次 OpenCode 提问前会自动等 H3 队列清空并释放 ComfyUI 缓存显存，确保 LLM 100% 满速驻留显存！）。
+
+| 步骤 | 做什么 | 说明 |
+|---|---|---|
+| ① 验卡＋装 ComfyUI | 强制校验 ≥ 70 GiB 显存、驱动 ≥ 580，安装固定版 ComfyUI + GPU 排队守卫扩展 | 兼容 A100-80GB / G4-96GB / H100-80GB |
+| ② 下载 H3 Ultra 权重 | 视频 ~70 GiB + 方案 A 生图 ~15.5 GiB（共 ~85.5 GiB） | 若暂时只想跑 LLM，可跳过 ②③④⑤ 直接跑 ⑥ |
+| ③ 生成 H3 工作流 | 自动生成 4 套官方 BF16 工作流 | — |
+| ④ 启动 ComfyUI（含排队守卫） | 默认开启 `ENABLE_GPU_BUSY_QUEUE=True`（阈值 `25%` + 自动卸载 Ollama） | 监听 `127.0.0.1:8188` |
+| ⑤ / ⑤-b 开界面与 H3 隧道 | 打印本机 `8189` 反代热切换命令 | 供 DramaClaw / 浏览器接入 |
+| ⑥ 一键部署 80G 满血 LLM ＋ 隧道 | 选预设（含 Gemma 4 Q4/Q8 及 70B/72B/80B/120B 旗舰），自动绑定 ComfyUI 反向显存接力并打印本机 `8191` 热切换命令 | 监听 `127.0.0.1:11435`，与 8188 互不冲突 |
+| ⑦ 双向联合自检 | 验证 LLM 401 鉴权 + 流式测速，以及 H3 `/v1/h3-image/health` 中的 `gpu_guard` 配置 | — |
+| ⑧ 统一 60 秒定时监控 | 同时监控 H3 + LLM 双服务进程、双隧道地址、GPU 显存与排队状态（默认关闭 LLM 保活以防抢占 H3） | — |
+| ⑨ 一键手动释放显存 / 停服 | 支持一键卸载 LLM 或释放 ComfyUI 显存，或全部停止后台服务 | 彻底停表需在 Colab 菜单断开并删除运行时 |""")
+
+C4_DUAL_H3 = dict(
+    C4_ULTRA_WEB,
+    source=C4_ULTRA_WEB['source'].replace(
+        'ENABLE_GPU_BUSY_QUEUE = False  # @param {type:"boolean"}',
+        'ENABLE_GPU_BUSY_QUEUE = True  # @param {type:"boolean"}',
+    ),
+)
+
+C6_DUAL_LLM = code(
+    "#@title ⑥ 一键部署 A100 80G / G4 96G 满血去审查 LLM API（自动绑定 H3 双向显存接力）＋ 公网隧道\n"
+    "LLM_PRESETS_SRC = " + repr(llm_presets_src) + "\n"
+    "LLM_CHECK_GPU_SRC = " + repr(llm_check_gpu_src) + "\n"
+    "LLM_REMOTE_DEPLOY_SRC = " + repr(llm_remote_deploy_src) + "\n"
+    "#@markdown **选择 A100 80G / G4 96G 满血预设（含 Gemma 4 Q4/Q8 双选 + 70B/72B/80B/120B 去审查逆向/Code 旗舰）**：\n"
+    f"PRESET = {json.dumps(_llm_80g_preset_default, ensure_ascii=False)}  #@param {_llm_80g_preset_param_json}\n"
+    """#@markdown 🔐 **LLM API 鉴权 Key**：留空优先读 Colab Secret `LLM_API_KEY`，仍空则自动生成随机 `sk-colab-...`。
+LLM_API_KEY_FORM = ""  #@param {type:"string"}
+#@markdown **Ollama 空闲保活时间（方案 1 推荐 `5m` 或 `10m`）**：空闲超时自动释放显存给 H3；期间 H3 发起生成时也会主动触发卸载无需等待。
+OLLAMA_KEEP_ALIVE = "10m"  #@param ["2m", "5m", "10m", "30m", "60m"]
+#@markdown **启用 H3 反向显存接力（推荐开启）**：H3 跑完后下次调用 OpenCode 时，自动等待 H3 队列空闲并释放 ComfyUI 缓存显存，确保 LLM 100% 驻留显存。
+ENABLE_COMFY_HANDOFF = True  #@param {type:"boolean"}
+#@markdown **部署后立即预热到显存**：若你准备先用 OpenCode 建议勾选；若准备马上先用 H3 跑视频可取消勾选节省加载时间。
+PREWARM_LLM = True  #@param {type:"boolean"}
+#@markdown **选用：LLM 专用 Cloudflare Named Tunnel Token**（留空自动开独立临时 `trycloudflare.com`；不要与 H3 共用同一个 Tunnel Token）。
+LLM_CF_TUNNEL_TOKEN = ""  #@param {type:"string"}
+LLM_FIXED_PUBLIC_URL = ""  #@param {type:"string"}
+LLM_LOCAL_PROXY_PORT = 8191  #@param {type:"integer"}
+USE_DRIVE_CACHE = False  #@param {type:"boolean"}
+#@markdown ---
+#@markdown **高级覆盖（留默认即按满血预设）**：
+OVERRIDE_ENGINE = ""  #@param ["", "ollama", "vllm", "llamacpp"]
+OVERRIDE_MODEL = ""  #@param {type:"string"}
+OVERRIDE_CTX = 0  #@param {type:"integer"}
+OVERRIDE_TEMPERATURE = -1.0  #@param {type:"number"}
+
+import importlib, json, os, re, secrets, subprocess, sys, time
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+WORK_DIR.mkdir(parents=True, exist_ok=True)
+(WORK_DIR / 'presets.py').write_text(LLM_PRESETS_SRC, encoding='utf-8')
+(WORK_DIR / 'check_gpu.py').write_text(LLM_CHECK_GPU_SRC, encoding='utf-8')
+(WORK_DIR / 'remote_deploy.py').write_text(LLM_REMOTE_DEPLOY_SRC, encoding='utf-8')
+
+if str(WORK_DIR) not in sys.path:
+    sys.path.insert(0, str(WORK_DIR))
+import presets as _llm_presets
+import check_gpu as _llm_check_gpu
+_llm_presets = importlib.reload(_llm_presets)
+_llm_check_gpu = importlib.reload(_llm_check_gpu)
+
+preset_key = PRESET.split('|', 1)[0].strip()
+cfg = _llm_presets.get_preset(preset_key)
+tier_info = _llm_presets.GPU_TIERS[cfg['gpu']]
+engine = OVERRIDE_ENGINE.strip().lower() or cfg['engine']
+model = OVERRIDE_MODEL.strip() or cfg['model']
+alias = cfg.get('alias') or preset_key
+if OVERRIDE_MODEL.strip() and engine != 'ollama':
+    alias = OVERRIDE_MODEL.strip()
+num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
+temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
+repeat_penalty = cfg.get('repeat_penalty')
+
+print('=== 📋 当前所选 80G 满血 LLM 预设 ===')
+print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios'])})")
+print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
+print(f"  上下文/并发 : {num_ctx} / 1 | 温度：{temperature} | repeat_penalty：{repeat_penalty} | 保活：{OLLAMA_KEEP_ALIVE}")
+print(f"  定位说明    : {cfg['description']}")
+if engine == 'llamacpp':
+    print('  ⚠️ 提示：该预设使用 llama.cpp（分片 GGUF），运行期间会常驻显存，跑 H3 视频前请在 ⑨ 勾选 STOP_LLM 释放显存。')
+print()
+
+# 二合一模式下只强校验显存与非 T4，允许 A100-80G / G4-96G / H100-80G 互跑 80G+ 预设
+probe = _llm_check_gpu.probe_gpu_and_system('/content')
+gpu_res = _llm_check_gpu.evaluate_gpu(
+    probe,
+    expect_gpu=None,
+    min_vram_gb=float(cfg.get('min_vram_gb', 38.0)),
+    min_cc=8.0,
+    min_disk_gb=float(cfg.get('min_disk_gb', 30.0)),
+    allow_t4=False,
+    strict_disk=False,
+)
+print(_llm_check_gpu.format_report(gpu_res))
+if not gpu_res['ok']:
+    raise RuntimeError('显存/显卡校验未通过：' + '; '.join(gpu_res.get('reasons') or []))
+
+for _sec_name in ('LLM_API_KEY', 'HF_TOKEN'):
+    try:
+        from google.colab import userdata
+        _val = (userdata.get(_sec_name) or '').strip()
+        if _val:
+            os.environ[_sec_name] = _val
+    except Exception:
+        pass
+
+if USE_DRIVE_CACHE and not Path('/content/drive/MyDrive').is_dir():
+    try:
+        from google.colab import drive
+        drive.mount('/content/drive')
+    except Exception as _e:
+        print('⚠️ 挂载 Drive 失败，改用本地磁盘：', _e)
+
+LLM_EFFECTIVE_KEY = (
+    LLM_API_KEY_FORM.strip()
+    or os.environ.get('LLM_API_KEY', '').strip()
+    or str(globals().get('LLM_EFFECTIVE_KEY') or '').strip()
+    or f'sk-colab-{secrets.token_hex(16)}'
+)
+
+LLM_DEPLOY_CFG = {
+    'preset': preset_key,
+    'engine': engine,
+    'model': model,
+    'alias': alias,
+    'ctx': num_ctx,
+    'num_parallel': 1,
+    'temperature': temperature,
+    'repeat_penalty': repeat_penalty,
+    'keep_alive': OLLAMA_KEEP_ALIVE,
+    'skip_warmup': not bool(PREWARM_LLM),
+    'comfy_handoff_url': 'http://127.0.0.1:8188' if ENABLE_COMFY_HANDOFF else '',
+    'gpu_memory_utilization': 0.90,
+    'tool_call_parser': cfg.get('tool_call_parser', ''),
+    'quantization': cfg.get('quantization', ''),
+    'api_key': LLM_EFFECTIVE_KEY,
+    'hf_token': os.environ.get('HF_TOKEN', '').strip(),
+    'cf_tunnel_token': LLM_CF_TUNNEL_TOKEN.strip(),
+    'drive_cache': bool(USE_DRIVE_CACHE),
+    'expect_gpu': '',
+    'min_vram_gb': float(cfg.get('min_vram_gb', 38.0)),
+    'min_cc': 8.0,
+    'min_disk_gb': float(cfg.get('min_disk_gb', 30.0)),
+    'allow_t4': False,
+    'strict_disk': False,
+    'ready_timeout': 1800,
+}
+CFG_PATH = WORK_DIR / 'deploy_config.json'
+STATE_PATH = WORK_DIR / 'state.json'
+DEPLOY_LOG = WORK_DIR / 'deploy.log'
+CFG_PATH.write_text(json.dumps(LLM_DEPLOY_CFG, ensure_ascii=False, indent=2), encoding='utf-8')
+
+# 如果 ComfyUI 正在缓存模型且开启了预热，先温和释放一下 ComfyUI 显存再预热 LLM
+if PREWARM_LLM and ENABLE_COMFY_HANDOFF:
+    try:
+        import urllib.request as _ur
+        _req = _ur.Request(
+            'http://127.0.0.1:8188/free',
+            data=json.dumps({'unload_models': True, 'free_memory': True}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        _ur.urlopen(_req, timeout=5).read()
+    except Exception:
+        pass
+
+kick = subprocess.run(
+    [sys.executable, str(WORK_DIR / 'remote_deploy.py'), '--config', str(CFG_PATH), '--background'],
+    text=True, capture_output=True,
+)
+if kick.stdout.strip():
+    print(kick.stdout.strip(), flush=True)
+if kick.stderr.strip():
+    print(kick.stderr.strip(), flush=True)
+if kick.returncode != 0:
+    raise RuntimeError(f'启动 LLM 部署失败 (exit {kick.returncode})')
+
+_ansi_re = re.compile(r'\\x1b\\[[0-9;?]*[A-Za-z]')
+_printed = 0
+_last_stage = ''
+_t0 = time.monotonic()
+_state = {}
+while time.monotonic() - _t0 < 2400:
+    time.sleep(2)
+    if DEPLOY_LOG.is_file():
+        lines = DEPLOY_LOG.read_text(encoding='utf-8', errors='replace').splitlines()
+        if len(lines) > _printed:
+            for ln in lines[_printed:]:
+                clean = _ansi_re.sub('', ln).replace('\\r', '').strip()
+                if clean:
+                    print('  ', clean, flush=True)
+            _printed = len(lines)
+    if not STATE_PATH.is_file():
+        continue
+    try:
+        _state = json.loads(STATE_PATH.read_text(encoding='utf-8'))
+    except Exception:
+        continue
+    st_val = str(_state.get('status') or '')
+    stage = str(_state.get('stage') or '')
+    if stage and stage != _last_stage:
+        print(f"[{(time.monotonic() - _t0)/60.0:4.1f} 分] 阶段：{stage} ({st_val})", flush=True)
+        _last_stage = stage
+    if st_val == 'ready':
+        break
+    if st_val == 'failed':
+        raise RuntimeError('LLM 部署失败：' + str(_state.get('error') or '请运行 ⑨ 查看日志'))
+else:
+    raise TimeoutError('LLM 部署超时，请运行 ⑨ 查看日志')
+
+raw_pub = str(_state.get('public_url') or '')
+LLM_PUBLIC_URL = (LLM_FIXED_PUBLIC_URL.strip().rstrip('/') if (LLM_FIXED_PUBLIC_URL.strip() and not raw_pub.startswith('https://')) else raw_pub.rstrip('/'))
+LLM_OPENAI_BASE = f'{LLM_PUBLIC_URL}/v1' if LLM_PUBLIC_URL.startswith('https://') else LLM_PUBLIC_URL
+LLM_SERVED_MODEL = str(_state.get('served_model') or alias)
+LLM_LOCAL_PORT = int(_state.get('local_port') or 11435)
+
+print('\\n' + '=' * 74)
+print('🎉 A100 80G 二合一工作站 — LLM OpenAI API 已就绪！')
+print(f'  OpenAI Base URL : {LLM_OPENAI_BASE}')
+print(f'  Model Name      : {LLM_SERVED_MODEL} (上下文 {num_ctx} | 单并发 | num_predict=-1)')
+print(f'  API Key         : {LLM_EFFECTIVE_KEY}')
+print(f'  双向显存接力    : {"✅ 已开启 (LLM ↔ ComfyUI :8188)" if ENABLE_COMFY_HANDOFF else "未开启"}')
+if LLM_PUBLIC_URL.startswith('https://'):
+    print('-' * 74)
+    print(f'🔗 本机固定反代（:{int(LLM_LOCAL_PROXY_PORT)}）一行热切换（OpenCode 永远固定 http://127.0.0.1:{int(LLM_LOCAL_PROXY_PORT)}/v1）：')
+    print(
+        f'   python tools/local_proxy.py set {LLM_PUBLIC_URL} '
+        f'--port {int(LLM_LOCAL_PROXY_PORT)} --config tools/.local_proxy_llm.json --api-key "{LLM_EFFECTIVE_KEY}"'
+    )
+print('=' * 74)
+"""
+)
+
+C7_DUAL_TEST = code("""#@title ⑦ 双向联合自检（LLM 鉴权＋流式测速 ＋ H3 GPU 排队守卫状态）
+TEST_PROMPT = "用两句话自我介绍，并说明当前模型最适合逆向还是代码开发。"  #@param {type:"string"}
+TEST_PUBLIC_TUNNEL = True  #@param {type:"boolean"}
+MAX_TOKENS = 1024  #@param {type:"integer"}
+
+import json, os, time, urllib.error, urllib.request
+from pathlib import Path
+
+# 1. 检查 H3 Ultra Web + GPU Guard 状态
+print('=== 1) MiniMax-H3 Ultra Web 健康与 GPU 排队守卫 ===')
+try:
+    h3_key = os.environ.get('H3_API_KEY', '').strip() or os.environ.get('H3_IMAGE_API_KEY', '').strip()
+    h3_hdrs = {'Authorization': f'Bearer {h3_key}', 'X-API-Key': h3_key} if h3_key else {}
+    with urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8188/v1/h3-image/health', headers=h3_hdrs), timeout=5) as r:
+        h3 = json.loads(r.read().decode('utf-8', errors='replace'))
+    print('  H3 生图/视频引擎 : ✅ 在线 | 权重就绪:', h3.get('ready'), '| 鉴权:', h3.get('site_auth_enabled'))
+    print('  GPU 排队守卫     :', json.dumps(h3.get('gpu_guard') or {}, ensure_ascii=False))
+except Exception as exc:
+    print('  H3 尚未启动（如果只用 LLM 可忽略）：', exc)
+
+# 2. 检查 LLM API + 流式测速
+print('\\n=== 2) LLM OpenAI API 连通性与流式测速 ===')
+WORK_DIR = Path('/content/colab_llm')
+_cfg = json.loads((WORK_DIR / 'deploy_config.json').read_text(encoding='utf-8'))
+_st = json.loads((WORK_DIR / 'state.json').read_text(encoding='utf-8'))
+api_key = str(globals().get('LLM_EFFECTIVE_KEY') or _cfg.get('api_key') or '')
+local_port = int(globals().get('LLM_LOCAL_PORT') or _st.get('local_port') or 11435)
+served_model = str(globals().get('LLM_SERVED_MODEL') or _st.get('served_model') or _cfg.get('alias') or _cfg['model'])
+public_url = str(globals().get('LLM_PUBLIC_URL') or _st.get('public_url') or '').rstrip('/')
+local_base = f'http://127.0.0.1:{local_port}/v1'
+
+def _req(url, *, headers=None, timeout=20):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=timeout) as resp:
+            return resp.status, resp.read().decode('utf-8', errors='replace')
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode('utf-8', errors='replace')
+
+auth_hdrs = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+if api_key:
+    c0, _ = _req(f'{local_base}/models', timeout=10)
+    print(f'  鉴权拦截（无 Key）: HTTP {c0}', '✅' if c0 == 401 else '⚠️')
+c1, b1 = _req(f'{local_base}/models', headers=auth_hdrs, timeout=15)
+print(f'  本地 /v1/models   : HTTP {c1}', '✅' if c1 == 200 else f'❌ {b1[:200]}')
+
+target_base = f'{public_url}/v1' if (TEST_PUBLIC_TUNNEL and public_url.startswith('https://')) else local_base
+print(f'  流式实测 -> {target_base}/chat/completions (model={served_model})')
+print('--- 输出 ---')
+req = urllib.request.Request(
+    f'{target_base}/chat/completions',
+    data=json.dumps({
+        'model': served_model,
+        'messages': [{'role': 'user', 'content': TEST_PROMPT}],
+        'max_tokens': int(MAX_TOKENS),
+        'stream': True,
+    }, ensure_ascii=False).encode('utf-8'),
+    headers={**auth_hdrs, 'Content-Type': 'application/json'},
+    method='POST',
+)
+t0 = time.monotonic()
+ttft = None
+chunks = 0
+in_think = False
+with urllib.request.urlopen(req, timeout=180) as resp:
+    for raw_line in resp:
+        line = raw_line.decode('utf-8', errors='replace').strip()
+        if not line.startswith('data:'):
+            continue
+        ds = line[5:].strip()
+        if ds == '[DONE]':
+            break
+        try:
+            delta = ((json.loads(ds).get('choices') or [{}])[0].get('delta') or {})
+            tp = delta.get('reasoning') or delta.get('reasoning_content') or ''
+            cp = delta.get('content') or ''
+            if tp:
+                if ttft is None: ttft = time.monotonic() - t0
+                if not in_think: print('[思考] ', end='', flush=True); in_think = True
+                chunks += 1; print(tp, end='', flush=True)
+            if cp:
+                if ttft is None: ttft = time.monotonic() - t0
+                if in_think: print('\\n[正文] ', end='', flush=True); in_think = False
+                chunks += 1; print(cp, end='', flush=True)
+        except Exception:
+            pass
+tot = time.monotonic() - t0
+tps = chunks / max(0.01, tot - (ttft or tot)) if chunks else 0.0
+print(f'\\n--- 首字 {ttft if ttft is not None else tot:.2f}s | 总耗时 {tot:.2f}s | {chunks} 分片 (~{tps:.1f} tok/s) ✅ ---')
+""")
+
+C8_DUAL_WATCH = code("""#@title ⑧ 统一 60 秒定时监控（双服务状态 + GPU 利用率/显存 + 排队守卫状态）
+#@markdown 默认关闭 `KEEP_LLM_WARM`（以免跑 H3 视频时每分钟把 LLM 顶回显存）；纯用 LLM 时可勾选开启，检测到 GPU ≥ 15% 或 ComfyUI 有任务会自动跳过。
+INTERVAL_SECONDS = 60  #@param {type:"integer"}
+MAX_MINUTES = 0  #@param {type:"integer"}
+KEEP_LLM_WARM = False  #@param {type:"boolean"}
+CLEAR_OUTPUT = True  #@param {type:"boolean"}
+
+import itertools, json, os, subprocess, time, urllib.request
+from pathlib import Path
+try:
+    from IPython.display import clear_output
+except Exception:
+    clear_output = None
+
+WORK_DIR = Path('/content/colab_llm')
+_interval = max(5, int(INTERVAL_SECONDS))
+_max_min = max(0, int(MAX_MINUTES))
+_start = time.monotonic()
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def _render_once(tick):
+    if CLEAR_OUTPUT and clear_output is not None:
+        clear_output(wait=True)
+    elapsed = (time.monotonic() - _start) / 60.0
+    print(f"=== ⏱ A100 80G 二合一监控｜第 {tick} 次刷新｜{time.strftime('%Y-%m-%d %H:%M:%S %Z')}｜已运行 {elapsed:.1f} 分 ===")
+    # H3 状态
+    h3_busy = False
+    try:
+        q = json.loads(urllib.request.urlopen('http://127.0.0.1:8188/queue', timeout=3).read())
+        r_cnt, p_cnt = len(q.get('queue_running') or []), len(q.get('queue_pending') or [])
+        h3_busy = (r_cnt + p_cnt) > 0
+        h3_h = json.loads(urllib.request.urlopen('http://127.0.0.1:8188/v1/h3-image/health', timeout=3).read())
+        gg = h3_h.get('gpu_guard') or {}
+        print(f"H3 Ultra (:8188) : ✅ 在线 | 队列 {r_cnt} 跑 / {p_cnt} 等 | 隧道: {globals().get('TUNNEL_URL') or '(见 ⑤-b)'}")
+        print(f"   GPU 排队守卫  : {'开' if gg.get('enabled') else '关'} (阈值>{gg.get('util_threshold')}% | 当前排队={gg.get('waiting')} | 累计等待={gg.get('total_waits')} | 卸载LLM={gg.get('ollama_unloads')}次)")
+    except Exception:
+        print('H3 Ultra (:8188) : 未启动')
+    # LLM 状态
+    st_p, cfg_p = WORK_DIR / 'state.json', WORK_DIR / 'deploy_config.json'
+    if st_p.is_file():
+        st = json.loads(st_p.read_text(encoding='utf-8'))
+        cfg = json.loads(cfg_p.read_text(encoding='utf-8')) if cfg_p.is_file() else {}
+        print(
+            f"LLM API  (:{st.get('local_port', 11435)}): 引擎({'✅' if _pid_alive(st.get('engine_pid')) else '❌'}) "
+            f"| 隧道({'✅' if _pid_alive(st.get('tunnel_pid')) else '❌'}) | 模型: {st.get('served_model')} | URL: {st.get('openai_base_url')}"
+        )
+        try:
+            ps = json.loads(urllib.request.urlopen('http://127.0.0.1:11434/api/ps', timeout=2).read())
+            loaded = [f"{m.get('name')} ({int(m.get('size_vram') or 0)/1024**3:.1f} GiB)" for m in (ps.get('models') or [])]
+            print(f"   Ollama 显存驻留: {loaded or '已自动释放（空载，H3 可满血使用 80 GiB）'}")
+        except Exception:
+            pass
+        if KEEP_LLM_WARM and not h3_busy and st.get('served_model'):
+            try:
+                u = int(float(subprocess.run(['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout.strip().splitlines()[0]))
+                if u < 15:
+                    key = str(cfg.get('api_key') or '')
+                    hdrs = {'Content-Type': 'application/json', **({'Authorization': f'Bearer {key}'} if key else {})}
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{int(st.get('local_port') or 11435)}/v1/chat/completions",
+                        data=json.dumps({'model': st.get('served_model'), 'messages': [{'role': 'user', 'content': '只回OK'}], 'max_tokens': 4, 'temperature': 0, 'reasoning_effort': 'none'}).encode(),
+                        headers=hdrs, method='POST',
+                    )
+                    urllib.request.urlopen(req, timeout=30).read()
+                    print('   LLM 保活探针   : ✅ 已触发')
+            except Exception as e:
+                print('   LLM 保活探针   : ⚠️', e)
+    else:
+        print('LLM API          : 未启动')
+
+    print('\\n=== GPU 状态（nvidia-smi）===')
+    print(subprocess.run(['nvidia-smi'], capture_output=True, text=True, timeout=15).stdout.strip())
+
+try:
+    for _tick in itertools.count(1):
+        _t0 = time.monotonic()
+        _render_once(_tick)
+        if _max_min > 0 and (time.monotonic() - _start) >= _max_min * 60:
+            break
+        time.sleep(max(1.0, _interval - (time.monotonic() - _t0)))
+except KeyboardInterrupt:
+    print('\\n⏹ 已停止监控（双服务仍在后台运行）。')
+""")
+
+C9_DUAL_DIAG = code("""#@title ⑨ 手动切换释放显存 / 诊断日志 / 停止全部后台服务
+#@markdown 需要马上切去跑 H3 视频时，可勾选 `UNLOAD_LLM_VRAM_NOW` 1 秒清空 Ollama 显存；切回跑 LLM 时可勾选 `FREE_COMFY_VRAM_NOW`。
+UNLOAD_LLM_VRAM_NOW = False  #@param {type:"boolean"}
+FREE_COMFY_VRAM_NOW = False  #@param {type:"boolean"}
+STOP_LLM = False  #@param {type:"boolean"}
+STOP_COMFY = False  #@param {type:"boolean"}
+
+import json, os, signal, subprocess, time, urllib.request
+from pathlib import Path
+
+WORK_DIR = Path('/content/colab_llm')
+st = json.loads((WORK_DIR / 'state.json').read_text(encoding='utf-8')) if (WORK_DIR / 'state.json').is_file() else {}
+
+if UNLOAD_LLM_VRAM_NOW:
+    try:
+        ps = json.loads(urllib.request.urlopen('http://127.0.0.1:11434/api/ps', timeout=3).read())
+        for m in ps.get('models') or []:
+            name = m.get('name')
+            if name:
+                req = urllib.request.Request(
+                    'http://127.0.0.1:11434/api/generate',
+                    data=json.dumps({'model': name, 'keep_alive': 0, 'stream': False}).encode(),
+                    headers={'Content-Type': 'application/json'}, method='POST',
+                )
+                urllib.request.urlopen(req, timeout=15).read()
+                print(f'🧹 已卸载 Ollama 显存模型：{name}')
+    except Exception as e:
+        print('⚠️ 卸载 Ollama 失败：', e)
+
+if FREE_COMFY_VRAM_NOW:
+    try:
+        req = urllib.request.Request(
+            'http://127.0.0.1:8188/free',
+            data=json.dumps({'unload_models': True, 'free_memory': True}).encode(),
+            headers={'Content-Type': 'application/json'}, method='POST',
+        )
+        urllib.request.urlopen(req, timeout=15).read()
+        print('🧹 已请求 ComfyUI 释放缓存显存')
+    except Exception as e:
+        print('⚠️ 释放 ComfyUI 显存失败：', e)
+
+if STOP_LLM:
+    for k in ('tunnel_pid', 'auth_proxy_pid', 'engine_pid', 'worker_pid'):
+        pid = st.get(k)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                print(f'🛑 已停止 LLM {k} (PID {pid})')
+            except OSError:
+                pass
+
+if STOP_COMFY:
+    if 'tun' in globals() and tun is not None and 'stop_process' in globals():
+        stop_process(tun); print('🛑 已停止 H3 隧道')
+    if 'server' in globals() and server is not None and 'stop_process' in globals():
+        stop_process(server); print('🛑 已停止 ComfyUI')
+
+time.sleep(1)
+print('\\n=== GPU 状态 ===')
+print(subprocess.run(['nvidia-smi'], capture_output=True, text=True).stdout)
+""")
+
 NOTEBOOKS = {
     'H3_Digital_Human.ipynb': cells,
     'H3_Basic_ComfyUI.ipynb': [HEAD_BASIC, C1_BASIC, C2_BASIC, C3_BASIC, C3B_BASIC, C4_BASIC, C_WATCH_BASIC, C_DIAG_BASIC],
@@ -2508,9 +3026,15 @@ NOTEBOOKS = {
         HEAD_ULTRA_WEB, C1_ULTRA_WEB, C2_ULTRA_WEB, C3_ULTRA_WEB,
         C4_ULTRA_WEB, C5_ULTRA_WEB, C5B_ULTRA_WEB, C6_ULTRA_WEB, C7_ULTRA_WEB,
     ],
+    'Colab_A100_80G_LLM_H3_Ultra.ipynb': [
+        HEAD_DUAL_80G, C1_ULTRA_WEB, C2_ULTRA_WEB, C3_ULTRA_WEB,
+        C4_DUAL_H3, C5_ULTRA_WEB, C5B_ULTRA_WEB, C6_DUAL_LLM,
+        C7_DUAL_TEST, C8_DUAL_WATCH, C9_DUAL_DIAG,
+    ],
 }
 GPU_TYPES = {
     'MiniMax_H3_Ultra_Web.ipynb': 'G4',
+    'Colab_A100_80G_LLM_H3_Ultra.ipynb': 'A100',
 }
 for fname, cs in NOTEBOOKS.items():
     nb = {'cells': cs,

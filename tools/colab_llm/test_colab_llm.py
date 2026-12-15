@@ -108,8 +108,7 @@ class GpuGuardTests(unittest.TestCase):
 class PresetAndSpecTests(unittest.TestCase):
     def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
         self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
-        self.assertLessEqual(len(presets.PRESETS), 9)
-        self.assertEqual(len(presets.PRESETS), 9)
+        self.assertEqual(len(presets.PRESETS), 15)
 
         seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
@@ -133,10 +132,16 @@ class PresetAndSpecTests(unittest.TestCase):
                 matches = presets.list_presets(scenario=sc, gpu=gpu)
                 self.assertGreaterEqual(len(matches), 1, f"Missing preset for ({sc}, {gpu})")
 
-        # Verify the 3 added uncensored non-Qwen presets exist with expected engines
-        self.assertEqual(presets.get_preset("a100-gemma4-unc")["engine"], "ollama")
+        # Verify key A100 80G RE/Code & Q4/Q8 Gemma4 presets enforce >=74 GiB where needed
+        self.assertEqual(presets.get_preset("a100-gemma4-unc")["min_vram_gb"], 38.0)
+        self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-kimi-dev-72b-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-deepseek-70b-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-llama-70b-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-coder-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-devstral-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["engine"], "llamacpp")
         self.assertEqual(presets.get_preset("g4-gpt-oss-unc")["engine"], "llamacpp")
-        self.assertEqual(presets.get_preset("g4-deepseek-unc")["engine"], "ollama")
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()
@@ -157,17 +162,21 @@ class PresetAndSpecTests(unittest.TestCase):
                 colab_llm.resolve_deploy_spec(bad_gpu_args)
 
     def test_colab_llm_notebook_embeds_all_presets_and_compiles(self) -> None:
-        nb_path = DIR.parent.parent / "Colab_LLM_API.ipynb"
-        self.assertTrue(nb_path.is_file(), f"Missing generated notebook: {nb_path}")
-        nb = json.loads(nb_path.read_text(encoding="utf-8"))
-        self.assertEqual(nb.get("nbformat"), 4)
-        code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
-        self.assertGreaterEqual(len(code_cells), 5)
-        for idx, cell in enumerate(code_cells):
-            compile(cell["source"], f"Colab_LLM_API.ipynb:code{idx}", "exec")
-        c1_src = code_cells[0]["source"]
+        for nb_name in ("Colab_LLM_API.ipynb", "Colab_A100_80G_LLM_H3_Ultra.ipynb"):
+            nb_path = DIR.parent.parent / nb_name
+            self.assertTrue(nb_path.is_file(), f"Missing generated notebook: {nb_path}")
+            nb = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertEqual(nb.get("nbformat"), 4)
+            code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+            self.assertGreaterEqual(len(code_cells), 5)
+            for idx, cell in enumerate(code_cells):
+                compile(cell["source"], f"{nb_name}:code{idx}", "exec")
+
+        llm_nb = json.loads((DIR.parent.parent / "Colab_LLM_API.ipynb").read_text(encoding="utf-8"))
+        c1_src = [c for c in llm_nb["cells"] if c.get("cell_type") == "code"][0]["source"]
         for preset_name, cfg in presets.PRESETS.items():
-            self.assertIn(f'"{preset_name} | {cfg["gpu"]} | {cfg["model"]} ', c1_src)
+            gpu_tag = f"{cfg['gpu']}(80G)" if (cfg["gpu"] == "A100" and float(cfg.get("min_vram_gb", 0)) >= 70) else cfg["gpu"]
+            self.assertIn(f'"{preset_name} | {gpu_tag} | {cfg["model"]} ', c1_src)
 
 
 class AuthProxyTests(unittest.TestCase):

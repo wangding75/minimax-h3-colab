@@ -22,8 +22,10 @@ import json
 import os
 import random
 import re
+import subprocess
 import time
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -506,6 +508,174 @@ def create_auth_middleware() -> Any:
     return _h3_auth_middleware
 
 
+_GPU_GUARD_STATUS: dict[str, Any] = {
+    "waiting": 0,
+    "last_wait_seconds": 0.0,
+    "total_waits": 0,
+    "ollama_unloads": 0,
+    "last_gpu_util": None,
+}
+
+
+def is_gpu_guard_enabled() -> bool:
+    return os.environ.get("H3_GPU_GUARD_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def get_gpu_guard_config() -> dict[str, Any]:
+    def _num(name: str, default: float) -> float:
+        try:
+            return float(os.environ.get(name, str(default)).strip())
+        except Exception:
+            return default
+
+    return {
+        "enabled": is_gpu_guard_enabled(),
+        "util_threshold": max(1.0, min(100.0, _num("H3_GPU_UTIL_THRESHOLD", 25.0))),
+        "poll_seconds": max(0.05, _num("H3_GPU_GUARD_POLL_SECONDS", 3.0)),
+        "max_wait_seconds": max(5.0, _num("H3_GPU_GUARD_MAX_WAIT_SECONDS", 600.0)),
+        "unload_ollama": os.environ.get("H3_GPU_GUARD_UNLOAD_OLLAMA", "1").strip().lower()
+        not in ("0", "false", "no", "off"),
+        "ollama_url": os.environ.get("H3_GPU_GUARD_OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/"),
+    }
+
+
+def query_gpu_stats() -> dict[str, int] | None:
+    """Query GPU utilization (%) and VRAM (MiB) via nvidia-smi."""
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        first = proc.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) < 3:
+            return None
+        return {
+            "util_pct": int(round(float(parts[0]))),
+            "vram_used_mib": int(round(float(parts[1]))),
+            "vram_total_mib": int(round(float(parts[2]))),
+        }
+    except Exception:
+        return None
+
+
+def unload_ollama_models(ollama_url: str = "http://127.0.0.1:11434") -> int:
+    """Unload any models currently held in VRAM by local Ollama so H3 gets full VRAM."""
+    base = str(ollama_url or "").strip().rstrip("/")
+    if not base:
+        return 0
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"{base}/api/ps", timeout=5) as resp:
+            ps_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return 0
+    models = [
+        str(m.get("name") or m.get("model") or "").strip()
+        for m in (ps_data.get("models") or [])
+        if isinstance(m, dict)
+    ]
+    models = [m for m in models if m]
+    if not models:
+        return 0
+    unloaded = 0
+    for name in models:
+        try:
+            payload = json.dumps({"model": name, "keep_alive": 0, "stream": False}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/generate",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with opener.open(req, timeout=20) as resp:
+                resp.read()
+            unloaded += 1
+        except Exception:
+            pass
+    return unloaded
+
+
+def create_gpu_guard_middleware(
+    *,
+    gpu_probe_fn: Any = None,
+    unload_ollama_fn: Any = None,
+) -> Any:
+    """aiohttp middleware that queues POST /prompt when GPU utilization exceeds threshold,
+    and optionally unloads idle local Ollama models to avoid VRAM OOM on shared 80G/96G GPUs.
+    """
+    from aiohttp import web
+
+    probe = gpu_probe_fn or query_gpu_stats
+    unloader = unload_ollama_fn or unload_ollama_models
+    gate_lock = asyncio.Lock()
+
+    @web.middleware
+    async def _h3_gpu_guard_middleware(req: Any, handler: Any) -> Any:
+        cfg = get_gpu_guard_config()
+        if not cfg["enabled"]:
+            return await handler(req)
+        if req.method.upper() != "POST" or req.path.rstrip("/") != "/prompt":
+            return await handler(req)
+
+        _GPU_GUARD_STATUS["waiting"] += 1
+        t_start = time.monotonic()
+        try:
+            async with gate_lock:
+                deadline = t_start + cfg["max_wait_seconds"]
+                waited = False
+                while True:
+                    stats = await asyncio.to_thread(probe)
+                    util = int(stats["util_pct"]) if isinstance(stats, dict) and "util_pct" in stats else 0
+                    _GPU_GUARD_STATUS["last_gpu_util"] = util
+                    if util <= cfg["util_threshold"]:
+                        break
+                    if time.monotonic() >= deadline:
+                        return web.json_response(
+                            openai_error_payload(
+                                f"GPU utilization ({util}%) stayed above threshold ({cfg['util_threshold']}%) "
+                                f"for >{int(cfg['max_wait_seconds'])}s; please retry after LLM finishes.",
+                                error_type="server_error",
+                                code="gpu_busy_timeout",
+                            ),
+                            status=503,
+                        )
+                    if not waited:
+                        waited = True
+                        _GPU_GUARD_STATUS["total_waits"] += 1
+                        print(
+                            f"[h3_gpu_guard] GPU busy ({util}% > {cfg['util_threshold']:.0f}%), queueing /prompt ...",
+                            flush=True,
+                        )
+                    await asyncio.sleep(cfg["poll_seconds"])
+
+                if cfg["unload_ollama"] and cfg["ollama_url"]:
+                    unloaded = await asyncio.to_thread(unloader, cfg["ollama_url"])
+                    if unloaded > 0:
+                        _GPU_GUARD_STATUS["ollama_unloads"] += unloaded
+                        print(
+                            f"[h3_gpu_guard] Unloaded {unloaded} idle Ollama model(s) before H3 generation",
+                            flush=True,
+                        )
+                        await asyncio.sleep(min(2.0, cfg["poll_seconds"]))
+
+                _GPU_GUARD_STATUS["last_wait_seconds"] = round(time.monotonic() - t_start, 2)
+                return await handler(req)
+        finally:
+            _GPU_GUARD_STATUS["waiting"] = max(0, _GPU_GUARD_STATUS["waiting"] - 1)
+
+    return _h3_gpu_guard_middleware
+
+
 def openai_error_payload(
     message: str,
     *,
@@ -595,11 +765,14 @@ async def _run_comfy_prompt(
 ) -> dict[str, str]:
     client_id = f"h3api-{uuid.uuid4().hex[:12]}"
     hdrs = dict(auth_headers or {})
+    submit_timeout = 30
+    if is_gpu_guard_enabled():
+        submit_timeout = max(30, int(get_gpu_guard_config()["max_wait_seconds"]) + 30)
     async with session.post(
         f"{local_comfy_url}/prompt",
         json={"prompt": graph, "client_id": client_id},
         headers=hdrs,
-        timeout=30,
+        timeout=submit_timeout,
     ) as resp:
         raw_text = await resp.text()
         if resp.status != 200:
@@ -674,6 +847,9 @@ def register_routes(
         status["allow_public_view_output"] = allow_public_view_output()
         status["output_dir"] = str(output_dir_fn())
         status["models"] = list(DEFAULT_MODELS)
+        guard_cfg = get_gpu_guard_config()
+        guard_cfg.update(_GPU_GUARD_STATUS)
+        status["gpu_guard"] = guard_cfg
         return web.json_response(status, status=200)
 
     @routes.get("/v1/models")
@@ -958,10 +1134,11 @@ def _auto_register() -> None:
     app = getattr(server_inst, "app", None)
     if app is not None and not getattr(app, "_h3_auth_middleware_installed", False):
         try:
+            app.middlewares.insert(0, create_gpu_guard_middleware())
             app.middlewares.insert(0, create_auth_middleware())
             app._h3_auth_middleware_installed = True
         except Exception as exc:
-            print(f"[h3_openai_image_api] warning: failed to attach site auth middleware: {exc}")
+            print(f"[h3_openai_image_api] warning: failed to attach site auth/gpu-guard middleware: {exc}")
 
     register_routes(
         server_inst.routes,
