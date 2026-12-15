@@ -1017,7 +1017,8 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         llama_cache.mkdir(parents=True, exist_ok=True)
         env["LLAMA_CACHE"] = str(llama_cache)
 
-    port = 8080
+    # Avoid port 8080 (occupied by Colab's own runtime proxy) and 8188 (ComfyUI)
+    port = 11436
     hf_model = normalize_hf_repo_arg(args.model)
     raw_par = int(getattr(args, "num_parallel", 0) or 0)
     num_par = raw_par if raw_par > 0 else 4
@@ -1082,11 +1083,11 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     )
     hdrs = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     _wait_for_http_ready(
-        f"http://127.0.0.1:{port}/v1/models",
+        f"http://127.0.0.1:{port}/health",
         eng_proc,
         state,
         headers=hdrs,
-        timeout_sec=max(int(args.ready_timeout), 1800),
+        timeout_sec=max(int(args.ready_timeout), 2400),
         label="llama-server",
     )
     return port, (args.alias or args.model), eng_proc.pid, None
