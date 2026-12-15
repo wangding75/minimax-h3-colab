@@ -19,29 +19,32 @@
 
 | 文件 | 作用 |
 |---|---|
-| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4`）与三大场景合并去重后的 **6 套精简预设** |
+| `presets.py` | 显卡阶梯规格（`L4` / `A100` / `G4`）与三大场景 **9 套精选预设**（含 3 套非千问去审查版） |
 | `check_gpu.py` | 独立零依赖验卡脚本（可直接传上 Colab 或在 Notebook Cell 1 运行） |
 | `remote_deploy.py` | 远端三引擎（Ollama + 鉴权反代 / vLLM / llama.cpp）与 cloudflared 部署脚本 |
 | `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
 | `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设去重与全覆盖校验） |
 
-## 6 套合并精简预设（3 场景 × 3 卡型，同卡同模型已合并）
+## 9 套精选预设（6 套常规合并 + 3 套非千问去审查 `abliterated` 版）
 
-| 预设名 | 适用场景 | 卡型 | 模型（默认 Ollama） | 上下文 / 并发 | 说明 |
-|---|---|---|---|---|---|
-| `l4-re-code` | `re` + `code` | `L4` | `qwen3-coder:30b` | 32K / 1 | L4 逆向 + Code 合并首选（30B-A3B MoE，强 Tool Calling） |
-| `l4-writing` | `writing` | `L4` | `qwen3:30b-a3b` | 32K / 1 | L4 中文写作与漫剧改稿首选 |
-| `a100-all` | `re` + `code` + `writing` | `A100` | `qwen3:32b` | 32K / 2 | A100 三合一主力（写作可加 `--temperature 0.75 --repeat-penalty 1.08`） |
-| `g4-re` | `re` | `G4` | `gpt-oss:120b` | 64K / 2 | G4 96GB 逆向旗舰（Tools + Thinking） |
-| `g4-code` | `code` | `G4` | `qwen3-coder-next` | 64K / 2 | G4 96GB 仓库级编程与长周期 Agent 旗舰 |
-| `g4-writing` | `writing` | `G4` | `qwen3:32b-q8_0` | 64K / 2 | G4 96GB 近无损 Q8_0 长篇设定集与高并发剧本洗稿 |
+| 预设名 | 适用场景 | 卡型 | 引擎 | 模型 | 上下文 / 并发 | 说明 |
+|---|---|---|---|---|---|---|
+| `l4-re-code` | `re` + `code` | `L4` | ollama | `qwen3-coder:30b` | 32K / 1 | L4 逆向 + Code 合并首选（30B-A3B MoE，强 Tool Calling） |
+| `l4-writing` | `writing` | `L4` | ollama | `qwen3:30b-a3b` | 32K / 1 | L4 中文写作与漫剧改稿首选 |
+| `a100-all` | `re` + `code` + `writing` | `A100` | ollama | `qwen3:32b` | 32K / 2 | A100 三合一主力（写作可加 `--temperature 0.75 --repeat-penalty 1.08`） |
+| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 32K / 2 | **去审查非千问**：Google Gemma 4 31B Dense 全能均衡 |
+| `g4-re` | `re` | `G4` | ollama | `gpt-oss:120b` | 64K / 2 | G4 96GB 逆向旗舰（OpenAI 原版，Tools + 三档思考） |
+| `g4-gpt-oss-unc` | `re` | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 32K / 1 | **去审查逆向天花板**：120B 分片 GGUF，走 `llama.cpp` 原生直拉 |
+| `g4-deepseek-unc` | `re` + `code` | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 64K / 2 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座非千问） |
+| `g4-code` | `code` | `G4` | ollama | `qwen3-coder-next` | 64K / 2 | G4 96GB 仓库级编程与长周期 Agent 旗舰 |
+| `g4-writing` | `writing` | `G4` | ollama | `qwen3:32b-q8_0` | 64K / 2 | G4 96GB 近无损 Q8_0 长篇设定集与高并发剧本洗稿 |
 
 > 仍支持通过 `--engine vllm|llamacpp --model ...` 临时覆盖或自定义模型。
 
 ## 常用命令（Windows PowerShell）
 
 ```powershell
-# 1. 查看全部 6 套精简预设（可按 --scenario re|code|writing 或 --gpu L4|A100|G4 过滤）
+# 1. 查看全部 9 套精选预设（可按 --scenario re|code|writing 或 --gpu L4|A100|G4 过滤）
 python tools/colab_llm/colab_llm.py presets
 python tools/colab_llm/colab_llm.py presets --scenario re
 
@@ -78,7 +81,7 @@ python tools/colab_llm/colab_llm.py stop --all-llm
 ## 在 Colab 网页 Notebook 中直接使用
 
 仓库根目录已提供由 `tools/build_notebooks.py` 生成的自包含笔记本 **[`Colab_LLM_API.ipynb`](../../Colab_LLM_API.ipynb)**：
-- 在 Google Colab 中选择 **打开笔记本 → GitHub → `wangding75/minimax-h3-colab` → `Colab_LLM_API.ipynb`** 即可直接下拉选择 6 套预设一键部署（内置前置验卡、OpenAI 鉴权 API、Cloudflare 隧道、流式自检与 60 秒定时监控）。
+- 在 Google Colab 中选择 **打开笔记本 → GitHub → `wangding75/minimax-h3-colab` → `Colab_LLM_API.ipynb`** 即可直接下拉选择 9 套预设一键部署（内置前置验卡、OpenAI 鉴权 API、Cloudflare 隧道、流式自检与 60 秒定时监控）。
 - 修改 `tools/colab_llm/*.py` 后运行 `python tools/build_notebooks.py` 即可同步重建笔记本。
 
 也可在自定义 Notebook 中直接运行独立脚本：

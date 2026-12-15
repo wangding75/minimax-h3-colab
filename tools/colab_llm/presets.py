@@ -38,8 +38,9 @@ GPU_TIERS: dict[str, dict[str, Any]] = {
     },
 }
 
-# One optimal model per (scenario, GPU) across L4 / A100 / G4;
-# identical (GPU, model) across scenarios are merged -> 6 presets covering all 9 slots.
+# Up to 9 curated presets across L4 / A100 / G4 (unique GPU+model pairs):
+#   - 6 merged base presets covering all 3x3 (scenario x GPU) slots
+#   - 3 uncensored/abliterated non-Qwen presets (Gemma 4 31B, GPT-OSS 120B, DeepSeek-R1 Llama 70B)
 PRESETS: dict[str, dict[str, Any]] = {
     # ------------------------------------------------------------------ L4 (22.5 GB)
     "l4-re-code": {
@@ -81,7 +82,20 @@ PRESETS: dict[str, dict[str, Any]] = {
         "temperature": 0.2,
         "min_vram_gb": 38.0,
         "min_disk_gb": 35.0,
-        "description": "A100 逆向 + Code + 写作三合一主力：32B Dense 强推理/工具调用/中文文风（写作可加 --temperature 0.75 --repeat-penalty 1.08）",
+        "description": "A100 逆向 + Code + 写作三合一主力：Qwen3 32B Dense（写作可加 --temperature 0.75 --repeat-penalty 1.08）",
+    },
+    "a100-gemma4-unc": {
+        "scenarios": ("re", "code", "writing"),
+        "gpu": "A100",
+        "engine": "ollama",
+        "model": "hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M",
+        "alias": "a100-gemma4-unc",
+        "num_ctx": 32768,
+        "num_parallel": 2,
+        "temperature": 0.3,
+        "min_vram_gb": 38.0,
+        "min_disk_gb": 30.0,
+        "description": "A100 去审查全能（非千问）：Google Gemma 4 31B Dense (~18.7 GB)，推理/代码/写作均衡（G4 可覆盖改 :Q8_0）",
     },
     # ------------------------------------------------------------------ G4 (96 GB Blackwell)
     "g4-re": {
@@ -95,7 +109,33 @@ PRESETS: dict[str, dict[str, Any]] = {
         "temperature": 0.15,
         "min_vram_gb": 88.0,
         "min_disk_gb": 85.0,
-        "description": "G4 96GB 逆向旗舰：Tools + Thinking 兼备，专啃重度混淆与内核",
+        "description": "G4 96GB 逆向旗舰：OpenAI GPT-OSS 120B 原版，Tools + 原生三档思考，专啃重度混淆与内核",
+    },
+    "g4-gpt-oss-unc": {
+        "scenarios": ("re",),
+        "gpu": "G4",
+        "engine": "llamacpp",
+        "model": "mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M",
+        "alias": "g4-gpt-oss-unc",
+        "num_ctx": 32768,
+        "num_parallel": 1,
+        "temperature": 0.15,
+        "min_vram_gb": 88.0,
+        "min_disk_gb": 105.0,
+        "description": "G4 96GB 去审查逆向天花板：GPT-OSS 120B abliterated (~88 GB 分片 GGUF，自动走 llama.cpp 原生直拉 + 三档思考)",
+    },
+    "g4-deepseek-unc": {
+        "scenarios": ("re", "code"),
+        "gpu": "G4",
+        "engine": "ollama",
+        "model": "hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M",
+        "alias": "g4-deepseek-unc",
+        "num_ctx": 65536,
+        "num_parallel": 2,
+        "temperature": 0.2,
+        "min_vram_gb": 88.0,
+        "min_disk_gb": 55.0,
+        "description": "G4 96GB 去审查深度推理（Llama 3.3 底座非千问）：DeepSeek-R1 70B imatrix (~42.5 GB)，长链推理强",
     },
     "g4-code": {
         "scenarios": ("code",),
@@ -108,7 +148,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "temperature": 0.15,
         "min_vram_gb": 88.0,
         "min_disk_gb": 70.0,
-        "description": "G4 96GB Code 旗舰：80B-A3B 仓库级编程与长周期自主 Agent",
+        "description": "G4 96GB Code 旗舰：Qwen3-Coder-Next 80B-A3B，仓库级编程与长周期自主 Agent",
     },
     "g4-writing": {
         "scenarios": ("writing",),

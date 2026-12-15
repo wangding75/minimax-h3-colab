@@ -3,7 +3,7 @@
   H3_Basic_ComfyUI.ipynb   基礎：ComfyUI＋H3 模型組＋OpenAI 生圖 API
   H3_Digital_Human.ipynb   數字人：基礎＋工作流＋上傳照片／貼提示詞／生成
   H3_Toybox.ipynb          Toybox 網頁前端
-  Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 6 套合併精簡預設＋強制驗卡＋鑑權隧道）
+  Colab_LLM_API.ipynb      多場景 LLM OpenAI API（L4/A100/G4 共 9 套預設，含 3 套非千問去審查版＋強制驗卡＋鑑權隧道）
   MiniMax_H3_Ultra_Web.ipynb  G4 96GB / H100 80GB 滿血版：官方 BF16 影片＋P-H3-Image 全 BF16 生圖＋Basic 全部整合功能
 筆記本是產物，要改請改這支再重新產生。"""
 import json, io, os
@@ -951,22 +951,25 @@ print(open('/content/toybox.log', encoding='utf-8', errors='ignore').read()[-200
 ]
 
 # ------------------------------------------------------------------ Colab_LLM_API.ipynb
-HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 6 套合并精简预设）
+HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 9 套精选预设）
 
 在 Google Colab（`L4` / `A100` / `G4`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），内置 **前置验卡防 T4 静默降级**、**全引擎 Bearer / X-API-Key 鉴权** 与 **Cloudflare 隧道**。
 
 > 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。
 
-### 6 套合并精简预设（3 场景 × 3 卡型，同卡同模型已合并）
+### 9 套精选预设（6 套常规合并 + 3 套非千问去审查 `abliterated` 版）
 
-| 预设名 | 适用场景 | 卡型 | 模型（默认 Ollama） | 上下文 / 并发 | 默认温度 | 说明 |
-|---|---|---|---|---|---:|---|
-| `l4-re-code` | 逆向 + Code | `L4` | `qwen3-coder:30b` | 32K / 1 | 0.15 | 30B-A3B MoE，极速吐字 + 强 MCP / IDE Tool Calling |
-| `l4-writing` | 中文写作 / 漫剧 | `L4` | `qwen3:30b-a3b` | 32K / 1 | 0.75 | 30B-A3B MoE，中文文采/对白多样性与速度兼得 |
-| `a100-all` | 逆向 + Code + 写作 | `A100` | `qwen3:32b` | 32K / 2 | 0.20 | 32B Dense 三合一主力（写作可覆盖温度 `0.75` + 重复惩罚 `1.08`） |
-| `g4-re` | 逆向分析 | `G4` | `gpt-oss:120b` | 64K / 2 | 0.15 | 96GB 单卡逆向旗舰（Tools + Thinking） |
-| `g4-code` | Code 开发 | `G4` | `qwen3-coder-next` | 64K / 2 | 0.15 | 96GB 仓库级编程与长周期自主 Agent 旗舰 |
-| `g4-writing` | 中文写作 / 漫剧 | `G4` | `qwen3:32b-q8_0` | 64K / 2 | 0.75 | 96GB 近无损 Q8_0 Dense 32B + 64K 设定集高并发洗稿 |
+| 预设名 | 适用场景 | 卡型 | 引擎 | 模型 | 上下文 / 并发 | 默认温度 | 说明 |
+|---|---|---|---|---|---|---:|---|
+| `l4-re-code` | 逆向 + Code | `L4` | ollama | `qwen3-coder:30b` | 32K / 1 | 0.15 | 30B-A3B MoE，极速吐字 + 强 MCP / IDE Tool Calling |
+| `l4-writing` | 中文写作 / 漫剧 | `L4` | ollama | `qwen3:30b-a3b` | 32K / 1 | 0.75 | 30B-A3B MoE，中文文采/对白多样性与速度兼得 |
+| `a100-all` | 逆向 + Code + 写作 | `A100` | ollama | `qwen3:32b` | 32K / 2 | 0.20 | 32B Dense 三合一主力（写作可覆盖温度 `0.75` + 重复惩罚 `1.08`） |
+| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 32K / 2 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，推理/代码/写作均衡 |
+| `g4-re` | 逆向分析 | `G4` | ollama | `gpt-oss:120b` | 64K / 2 | 0.15 | 96GB 单卡逆向旗舰（OpenAI 原版，Tools + 三档思考） |
+| `g4-gpt-oss-unc` | 逆向分析 | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 32K / 1 | 0.15 | **去审查逆向天花板**：120B 分片 GGUF (~88 GB)，自动走 `llama.cpp` 原生直拉 |
+| `g4-deepseek-unc` | 逆向 + Code | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 64K / 2 | 0.20 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座非千问，~42.5 GB） |
+| `g4-code` | Code 开发 | `G4` | ollama | `qwen3-coder-next` | 64K / 2 | 0.15 | 96GB 仓库级编程与长周期自主 Agent 旗舰 |
+| `g4-writing` | 中文写作 / 漫剧 | `G4` | ollama | `qwen3:32b-q8_0` | 64K / 2 | 0.75 | 96GB 近无损 Q8_0 Dense 32B + 64K 设定集高并发洗稿 |
 
 ### 执行步骤
 
@@ -1266,7 +1269,8 @@ C3_LLM = code("""#@title ③ 内置 OpenAI API 连通性自检（鉴权拦截 40
 TEST_PROMPT = "用两句话自我介绍，并说明当前模型最适合什么场景。"  #@param {type:"string"}
 #@markdown 同时通过公网 Cloudflare 隧道测试外部连通性（验证端到端公网调用）。
 TEST_PUBLIC_TUNNEL = True  #@param {type:"boolean"}
-MAX_TOKENS = 256  #@param {type:"integer"}
+#@markdown 最大生成 token 数（思考模型建议 >= 1024，避免思考过程耗尽额度导致正文截断）。
+MAX_TOKENS = 1024  #@param {type:"integer"}
 
 import json, time, urllib.error, urllib.request
 from pathlib import Path
@@ -1339,6 +1343,7 @@ req = urllib.request.Request(
 t0 = time.monotonic()
 ttft = None
 chunks = 0
+in_think = False
 with urllib.request.urlopen(req, timeout=180) as resp:
     for raw_line in resp:
         line = raw_line.decode('utf-8', errors='replace').strip()
@@ -1350,16 +1355,30 @@ with urllib.request.urlopen(req, timeout=180) as resp:
         try:
             obj = json.loads(data_str)
             delta = ((obj.get('choices') or [{}])[0].get('delta') or {})
-            piece = delta.get('content') or delta.get('reasoning_content') or ''
-            if piece:
+            think_piece = delta.get('reasoning') or delta.get('reasoning_content') or ''
+            text_piece = delta.get('content') or ''
+            if think_piece:
                 if ttft is None:
                     ttft = time.monotonic() - t0
+                if not in_think:
+                    print('[思考] ', end='', flush=True)
+                    in_think = True
                 chunks += 1
-                print(piece, end='', flush=True)
+                print(think_piece, end='', flush=True)
+            if text_piece:
+                if ttft is None:
+                    ttft = time.monotonic() - t0
+                if in_think:
+                    print('\\n[正文] ', end='', flush=True)
+                    in_think = False
+                chunks += 1
+                print(text_piece, end='', flush=True)
         except Exception:
             pass
 total_s = time.monotonic() - t0
-print(f'\\n--- 测速结果：首字延迟 {ttft if ttft is not None else total_s:.2f}s | 总耗时 {total_s:.2f}s | 收到 {chunks} 个流式分片 ✅ ---')
+gen_s = max(0.01, total_s - (ttft if ttft is not None else total_s))
+tps = chunks / gen_s if chunks > 0 else 0.0
+print(f'\\n--- 测速结果：首字延迟 {ttft if ttft is not None else total_s:.2f}s | 总耗时 {total_s:.2f}s | {chunks} 分片 (~{tps:.1f} tok/s) ✅ ---')
 """)
 
 C4_LLM = code("""#@title ④（选用）定时监控：每 60 秒原地刷新 GPU、LLM API 状态与引擎日志

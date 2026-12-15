@@ -344,12 +344,12 @@ def cmd_presets(args: argparse.Namespace) -> int:
     if not rows:
         print("没有匹配的预设。")
         return 0
-    print(f"{'预设名':<14} {'适用场景':<18} {'卡型':<5} {'引擎':<8} {'上下文':<7} {'并发':<4} {'温度':<5} {'模型'}")
-    print("-" * 98)
+    print(f"{'预设名':<18} {'适用场景':<18} {'卡型':<5} {'引擎':<9} {'上下文':<7} {'并发':<4} {'温度':<5} {'模型'}")
+    print("-" * 108)
     for r in rows:
         sc_str = "+".join(r["scenarios"])
         print(
-            f"{r['name']:<14} {sc_str:<18} {r['gpu']:<5} {r['engine']:<8} "
+            f"{r['name']:<18} {sc_str:<18} {r['gpu']:<5} {r['engine']:<9} "
             f"{r['num_ctx']:<7} {r.get('num_parallel', 2):<4} {r['temperature']:<5} {r['model']}"
         )
         print(f"    └─ {r['description']}")
@@ -757,7 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gpu.set_defaults(func=cmd_check_gpu)
 
     p_st = sub.add_parser("start", help="开卡 -> 强制先验卡 -> 部署 LLM 引擎 -> 暴露 OpenAI 接口")
-    p_st.add_argument("--preset", default="", help="预设名（共 6 套：l4-re-code / l4-writing / a100-all / g4-re / g4-code / g4-writing）")
+    p_st.add_argument("--preset", default="", help="预设名（共 9 套，含 3 套非千问去审查版，运行 presets 查看）")
     p_st.add_argument("--gpu", default="", help="覆盖卡型：L4 / A100 / G4")
     p_st.add_argument("--engine", default="", choices=("", *preset_mod.ALLOWED_ENGINES))
     p_st.add_argument("--model", default="", help="覆盖模型名")

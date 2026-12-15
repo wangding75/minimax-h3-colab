@@ -109,7 +109,7 @@ class PresetAndSpecTests(unittest.TestCase):
     def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
         self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
         self.assertLessEqual(len(presets.PRESETS), 9)
-        self.assertEqual(len(presets.PRESETS), 6)
+        self.assertEqual(len(presets.PRESETS), 9)
 
         seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
@@ -127,11 +127,16 @@ class PresetAndSpecTests(unittest.TestCase):
                 self.assertNotIn(pair, seen_gpu_model, f"Duplicate (gpu, model) pair: {pair}")
                 seen_gpu_model.add(pair)
 
-        # Every (scenario, gpu) slot out of 3x3=9 must map to exactly one preset
+        # Every (scenario, gpu) slot out of 3x3=9 must map to at least one preset
         for sc in presets.ALLOWED_SCENARIOS:
             for gpu in presets.ALLOWED_GPUS:
                 matches = presets.list_presets(scenario=sc, gpu=gpu)
-                self.assertEqual(len(matches), 1, f"Expected 1 preset for ({sc}, {gpu}), got {matches}")
+                self.assertGreaterEqual(len(matches), 1, f"Missing preset for ({sc}, {gpu})")
+
+        # Verify the 3 added uncensored non-Qwen presets exist with expected engines
+        self.assertEqual(presets.get_preset("a100-gemma4-unc")["engine"], "ollama")
+        self.assertEqual(presets.get_preset("g4-gpt-oss-unc")["engine"], "llamacpp")
+        self.assertEqual(presets.get_preset("g4-deepseek-unc")["engine"], "ollama")
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()
@@ -263,6 +268,20 @@ class CompactLogTests(unittest.TestCase):
     def test_clean_log_line_strips_ansi_and_braille_spinners(self) -> None:
         raw = "\x1b[2K\x1b[1Gverifying sha256 digest ⠏   pulling manifest\r\n"
         self.assertEqual(remote_deploy.clean_log_line(raw), "verifying sha256 digest pulling manifest")
+
+    def test_normalize_hf_repo_arg_strips_prefixes(self) -> None:
+        self.assertEqual(
+            remote_deploy.normalize_hf_repo_arg("hf.co/mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M"),
+            "mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M",
+        )
+        self.assertEqual(
+            remote_deploy.normalize_hf_repo_arg("https://huggingface.co/bartowski/foo:Q4_K_M"),
+            "bartowski/foo:Q4_K_M",
+        )
+        self.assertEqual(
+            remote_deploy.normalize_hf_repo_arg("mradermacher/foo:Q4_K_M"),
+            "mradermacher/foo:Q4_K_M",
+        )
 
     def test_ollama_pull_model_compresses_progress_stream(self) -> None:
         import tempfile

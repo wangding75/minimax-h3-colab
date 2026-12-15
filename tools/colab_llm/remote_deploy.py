@@ -69,6 +69,11 @@ def clean_log_line(raw: str) -> str:
     return text
 
 
+def normalize_hf_repo_arg(model: str) -> str:
+    """Strip optional hf.co/ or https://huggingface.co/ prefix for llama-server -hf."""
+    return re.sub(r"^(?:https?://)?(?:hf\.co|huggingface\.co)/", "", str(model or "").strip(), flags=re.I)
+
+
 def mask_secret(value: str) -> str:
     clean = str(value or "").strip()
     if not clean:
@@ -395,7 +400,13 @@ def _ollama_pull_model(
             except json.JSONDecodeError:
                 continue
             if evt.get("error"):
-                raise RuntimeError(f"ollama pull {model} 失败：{evt['error']}")
+                err_msg = str(evt["error"])
+                if "sharded" in err_msg.lower():
+                    raise RuntimeError(
+                        f"ollama pull {model} 失败：{err_msg}（该 HF 量化 >50 GB 为分片 GGUF，Ollama 远端直拉不支持分片；"
+                        "请将引擎切为 llamacpp，或改用 g4-gpt-oss-unc 预设原生直拉分片）"
+                    )
+                raise RuntimeError(f"ollama pull {model} 失败：{err_msg}")
 
             status = str(evt.get("status") or "").strip()
             total = int(evt.get("total") or 0)
@@ -836,18 +847,22 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         env["LLAMA_CACHE"] = str(llama_cache)
 
     port = 8080
+    hf_model = normalize_hf_repo_arg(args.model)
+    num_par = max(1, int(args.num_parallel or 1))
     cmd = [
         bin_path,
         "-hf",
-        args.model,
+        hf_model,
         "--host",
         "127.0.0.1",
         "--port",
         str(port),
         "-ngl",
-        "99",
+        "999",
         "-c",
         str(int(args.ctx)),
+        "-np",
+        str(num_par),
         "-fa",
         "on",
         "--cache-type-k",
@@ -862,7 +877,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         cmd.extend(["--alias", args.alias])
 
     state.save(stage="starting_llamacpp")
-    state.log(f"启动 llama-server：-hf {args.model} (ctx={args.ctx}, flash-attn=on, KV=q8_0)...")
+    state.log(f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par}, flash-attn=on, KV=q8_0)...")
     eng_fh = state.engine_log.open("a", encoding="utf-8")
     eng_proc = subprocess.Popen(
         cmd,
@@ -878,7 +893,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         eng_proc,
         state,
         headers=hdrs,
-        timeout_sec=args.ready_timeout,
+        timeout_sec=max(int(args.ready_timeout), 1800),
         label="llama-server",
     )
     return port, (args.alias or args.model), eng_proc.pid, None
