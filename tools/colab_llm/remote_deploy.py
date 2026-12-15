@@ -1118,6 +1118,9 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     if num_par > 1:
         pool_mult = num_par if (float(args.min_vram_gb or 0) >= 88.0 or kv_type != "f16") else min(num_par, 2)
         total_ctx = slot_ctx * pool_mult
+        if kv_type == "auto":
+            cap = 786432 if float(args.min_vram_gb or 0) >= 88.0 else 393216
+            total_ctx = max(slot_ctx, min(total_ctx, cap))
     else:
         total_ctx = slot_ctx
     local_gguf, local_mmproj = _fast_download_llamacpp_gguf(hf_model, state, env, drive_root)
