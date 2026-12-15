@@ -248,7 +248,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "top_p": 0.95,
         "top_k": 20,
         "min_p": 0.0,
-        "repeat_penalty": 1.05,
+        "repeat_penalty": 1.0,
         "min_vram_gb": 88.0,
         "min_disk_gb": 95.0,
         "description": "G4 96GB 2026 智商天花板去审查：Qwen3.5-122B-A10B imatrix i1-Q5_K_S（78.4 GiB 5-bit / 10B 激活），2×256K 共享池 + 官方思考编码采样（~89/95.6 GiB）",
