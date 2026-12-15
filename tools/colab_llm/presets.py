@@ -90,12 +90,12 @@ PRESETS: dict[str, dict[str, Any]] = {
         "engine": "ollama",
         "model": "hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M",
         "alias": "a100-gemma4-unc",
-        "num_ctx": 32768,
-        "num_parallel": 2,
+        "num_ctx": 262144,
+        "num_parallel": 1,
         "temperature": 0.3,
         "min_vram_gb": 38.0,
         "min_disk_gb": 30.0,
-        "description": "A100 去审查全能（非千问）：Google Gemma 4 31B Dense (~18.7 GB)，推理/代码/写作均衡（G4 可覆盖改 :Q8_0）",
+        "description": "A100 去审查全能（非千问）：Google Gemma 4 31B Dense (~18.7 GB)，单并发拉满原生 256K 上下文（G4 可改 :Q8_0）",
     },
     # ------------------------------------------------------------------ G4 (96 GB Blackwell)
     "g4-re": {

@@ -32,7 +32,7 @@
 | `l4-re-code` | `re` + `code` | `L4` | ollama | `qwen3-coder:30b` | 32K / 1 | L4 逆向 + Code 合并首选（30B-A3B MoE，强 Tool Calling） |
 | `l4-writing` | `writing` | `L4` | ollama | `qwen3:30b-a3b` | 32K / 1 | L4 中文写作与漫剧改稿首选 |
 | `a100-all` | `re` + `code` + `writing` | `A100` | ollama | `qwen3:32b` | 32K / 2 | A100 三合一主力（写作可加 `--temperature 0.75 --repeat-penalty 1.08`） |
-| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 32K / 2 | **去审查非千问**：Google Gemma 4 31B Dense 全能均衡 |
+| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K 上下文 |
 | `g4-re` | `re` | `G4` | ollama | `gpt-oss:120b` | 64K / 2 | G4 96GB 逆向旗舰（OpenAI 原版，Tools + 三档思考） |
 | `g4-gpt-oss-unc` | `re` | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 32K / 1 | **去审查逆向天花板**：120B 分片 GGUF，走 `llama.cpp` 原生直拉 |
 | `g4-deepseek-unc` | `re` + `code` | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 64K / 2 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座非千问） |

@@ -964,7 +964,7 @@ HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 ·
 | `l4-re-code` | 逆向 + Code | `L4` | ollama | `qwen3-coder:30b` | 32K / 1 | 0.15 | 30B-A3B MoE，极速吐字 + 强 MCP / IDE Tool Calling |
 | `l4-writing` | 中文写作 / 漫剧 | `L4` | ollama | `qwen3:30b-a3b` | 32K / 1 | 0.75 | 30B-A3B MoE，中文文采/对白多样性与速度兼得 |
 | `a100-all` | 逆向 + Code + 写作 | `A100` | ollama | `qwen3:32b` | 32K / 2 | 0.20 | 32B Dense 三合一主力（写作可覆盖温度 `0.75` + 重复惩罚 `1.08`） |
-| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 32K / 2 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，推理/代码/写作均衡 |
+| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | 0.30 | **去审查非千问**：Google Gemma 4 31B Dense，单并发拉满原生 256K 上下文 |
 | `g4-re` | 逆向分析 | `G4` | ollama | `gpt-oss:120b` | 64K / 2 | 0.15 | 96GB 单卡逆向旗舰（OpenAI 原版，Tools + 三档思考） |
 | `g4-gpt-oss-unc` | 逆向分析 | `G4` | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 32K / 1 | 0.15 | **去审查逆向天花板**：120B 分片 GGUF (~88 GB)，自动走 `llama.cpp` 原生直拉 |
 | `g4-deepseek-unc` | 逆向 + Code | `G4` | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 64K / 2 | 0.20 | **去审查深度推理**：DeepSeek-R1 70B（Llama 3.3 底座非千问，~42.5 GB） |
@@ -1010,6 +1010,7 @@ STRICT_GPU_MATCH = True  #@param {type:"boolean"}
 OVERRIDE_ENGINE = ""  #@param ["", "ollama", "vllm", "llamacpp"]
 OVERRIDE_MODEL = ""  #@param {type:"string"}
 OVERRIDE_CTX = 0  #@param {type:"integer"}
+OVERRIDE_NUM_PARALLEL = 0  #@param {type:"integer"}
 OVERRIDE_TEMPERATURE = -1.0  #@param {type:"number"}
 OVERRIDE_REPEAT_PENALTY = 0.0  #@param {type:"number"}
 
@@ -1038,7 +1039,7 @@ alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
-num_parallel = int(cfg.get('num_parallel', 2))
+num_parallel = int(OVERRIDE_NUM_PARALLEL) if int(OVERRIDE_NUM_PARALLEL) > 0 else int(cfg.get('num_parallel', 2))
 temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
 repeat_penalty = (
     float(OVERRIDE_REPEAT_PENALTY)
