@@ -419,6 +419,65 @@ class CliSafetyFlowTests(unittest.TestCase):
         uploaded_files = [str(c) for c in calls if c and c[0] == "upload"]
         self.assertEqual(uploaded_files, [])
 
+    def test_monitor_panel_and_session_resolution(self) -> None:
+        self.assertEqual(colab_llm._format_bar(50, 100, width=10), "[█████░░░░░]  50.0%")
+        self.assertEqual(colab_llm._format_bar(0, 0, width=10), "[░░░░░░░░░░]   0.0%")
+
+        # Auto-selects unique active llm-* session; rejects 0 or >1 without -s
+        with mock.patch.object(colab_llm, "list_active_sessions", return_value=(["llm-g4-1"], "llm-g4-1")):
+            self.assertEqual(colab_llm._resolve_monitor_session(""), "llm-g4-1")
+        with mock.patch.object(colab_llm, "list_active_sessions", return_value=([], "")):
+            with self.assertRaises(RuntimeError):
+                colab_llm._resolve_monitor_session("")
+        with mock.patch.object(colab_llm, "list_active_sessions", return_value=(["llm-a", "llm-b"], "a\nb")):
+            with self.assertRaises(RuntimeError):
+                colab_llm._resolve_monitor_session("")
+        self.assertEqual(colab_llm._resolve_monitor_session("custom-sess"), "custom-sess")
+
+        # llama-server slots rendering
+        llama_data = {
+            "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+            "ram_used_gib": 11.0,
+            "ram_total_gib": 176.9,
+            "vram_used_gib": 79.6,
+            "vram_total_gib": 95.6,
+            "gpu_util": 42.0,
+            "gpu_temp": 48.0,
+            "power_w": 220.0,
+            "power_limit_w": 600.0,
+            "disk_used_gib": 59.8,
+            "disk_total_gib": 235.7,
+            "served_model": "g4-gpt-oss-unc",
+            "openai_base_url": "https://example.trycloudflare.com/v1",
+            "engine_alive": True,
+            "tunnel_alive": True,
+            "slots": [
+                {"id": 0, "busy": True, "n_ctx": 131072},
+                {"id": 1, "busy": False, "n_ctx": 131072},
+            ],
+        }
+        panel = colab_llm._render_monitor_panel("llm-g4-1", llama_data, "Current balance: 2678 compute units\nUsage rate: 12.35/hr")
+        self.assertIn("系统 RAM:", panel)
+        self.assertIn("GPU RAM :", panel)
+        self.assertIn("GPU 算力:", panel)
+        self.assertIn("磁盘空间:", panel)
+        self.assertIn("1/2 活跃", panel)
+        self.assertIn("#0:🔥忙(128K)", panel)
+        self.assertIn("g4-gpt-oss-unc", panel)
+        self.assertIn("Usage rate: 12.35/hr", panel)
+
+        # Ollama ps fallback rendering + CLI invocation
+        ollama_data = dict(llama_data)
+        ollama_data.pop("slots")
+        ollama_data["ollama_ps"] = [{"name": "a100-all:latest", "vram_gib": 24.5}]
+        panel_ol = colab_llm._render_monitor_panel("llm-a100-1", ollama_data, "")
+        self.assertIn("显存驻留: a100-all:latest (24.5 GiB)", panel_ol)
+
+        parser = colab_llm.build_parser()
+        mon_args = parser.parse_args(["monitor", "-s", "llm-g4-1", "--watch", "5"])
+        self.assertEqual(mon_args.session, "llm-g4-1")
+        self.assertEqual(mon_args.watch, 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,7 +75,9 @@ python tools/colab_llm/colab_llm.py start --preset g4-re --auto-stop-minutes 120
 #   - 自定义 vLLM / llama.cpp 模型或使用固定 Cloudflare Named Tunnel Token
 python tools/colab_llm/colab_llm.py start --gpu G4 --engine vllm --model Qwen/Qwen3-32B --ctx 65536 --cf-tunnel-token "<token>"
 
-# 5. 查看状态 / 日志
+# 5. 查看状态 / 资源使用率面板 / 日志
+python tools/colab_llm/colab_llm.py monitor                  # 自动识别当前会话，打印 RAM/GPU/显存/磁盘/并发槽位进度条
+python tools/colab_llm/colab_llm.py monitor --watch 5        # 每 5 秒原地刷新（类似 Colab 网页右侧资源面板）
 python tools/colab_llm/colab_llm.py status -s <session>
 python tools/colab_llm/colab_llm.py logs -s <session> --which engine
 

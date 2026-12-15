@@ -712,6 +712,174 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_bar(used: float, total: float, width: int = 24) -> str:
+    pct = min(1.0, max(0.0, used / total)) if total > 0 else 0.0
+    filled = int(round(pct * width))
+    return f"[{'█' * filled}{'░' * (width - filled)}] {pct * 100:5.1f}%"
+
+
+def _resolve_monitor_session(explicit: str) -> str:
+    if explicit.strip():
+        return explicit.strip()
+    names, raw = list_active_sessions()
+    if len(names) == 1:
+        return names[0]
+    if not names:
+        raise RuntimeError("未检测到活跃的 `llm-*` 会话（请先开机或显式传入 -s <session>）。")
+    raise RuntimeError(f"检测到多个活跃会话 {names}，请用 -s <session> 指定要查看的会话。\n{raw}")
+
+
+def _collect_remote_resources(session: str) -> dict[str, Any]:
+    code = (
+        "import json, os, shutil, subprocess, urllib.request\n"
+        "from pathlib import Path\n"
+        "out = {}\n"
+        "mem = {}\n"
+        "try:\n"
+        "    for ln in open('/proc/meminfo'):\n"
+        "        k, v = ln.split(':', 1)\n"
+        "        mem[k] = int(v.strip().split()[0]) / 1048576.0\n"
+        "except Exception:\n"
+        "    pass\n"
+        "ram_tot = mem.get('MemTotal', 0.0)\n"
+        "out['ram_total_gib'] = round(ram_tot, 1)\n"
+        "out['ram_used_gib'] = round(max(0.0, ram_tot - mem.get('MemAvailable', 0.0)), 1)\n"
+        "du = shutil.disk_usage('/content')\n"
+        "out['disk_used_gib'] = round(du.used / 2**30, 1)\n"
+        "out['disk_total_gib'] = round(du.total / 2**30, 1)\n"
+        "try:\n"
+        "    smi = subprocess.run(\n"
+        "        ['nvidia-smi', '--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit',\n"
+        "         '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=10\n"
+        "    ).stdout.strip().splitlines()[0].split(',')\n"
+        "    out['gpu_name'] = smi[0].strip()\n"
+        "    out['vram_used_gib'] = round(float(smi[1]) / 1024.0, 1)\n"
+        "    out['vram_total_gib'] = round(float(smi[2]) / 1024.0, 1)\n"
+        "    out['gpu_util'] = round(float(smi[3]), 1)\n"
+        "    out['gpu_temp'] = round(float(smi[4]), 0)\n"
+        "    out['power_w'] = round(float(smi[5]), 0)\n"
+        "    out['power_limit_w'] = round(float(smi[6]), 0)\n"
+        "except Exception as exc:\n"
+        "    out['gpu_error'] = str(exc)\n"
+        "sp = Path('/content/colab_llm/state.json')\n"
+        "cp = Path('/content/colab_llm/deploy_config.json')\n"
+        "st = json.loads(sp.read_text(encoding='utf-8')) if sp.is_file() else {}\n"
+        "cfg = json.loads(cp.read_text(encoding='utf-8')) if cp.is_file() else {}\n"
+        "def _alive(pid):\n"
+        "    if not isinstance(pid, int) or pid <= 0: return False\n"
+        "    try: os.kill(pid, 0); return True\n"
+        "    except OSError: return False\n"
+        "out['served_model'] = st.get('served_model') or ''\n"
+        "out['openai_base_url'] = st.get('openai_base_url') or ''\n"
+        "out['local_port'] = int(st.get('local_port') or 0)\n"
+        "out['engine_alive'] = _alive(st.get('engine_pid'))\n"
+        "out['tunnel_alive'] = _alive(st.get('tunnel_pid'))\n"
+        "key = str(cfg.get('api_key') or '')\n"
+        "hdrs = {'Authorization': f'Bearer {key}'} if key else {}\n"
+        "if out['local_port']:\n"
+        "    try:\n"
+        "        req = urllib.request.Request(f'http://127.0.0.1:{out[\"local_port\"]}/slots', headers=hdrs)\n"
+        "        sl = json.loads(urllib.request.urlopen(req, timeout=3).read().decode())\n"
+        "        if isinstance(sl, list):\n"
+        "            out['slots'] = [{'id': s.get('id'), 'busy': bool(s.get('is_processing')), 'n_ctx': s.get('n_ctx')} for s in sl]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "if 'slots' not in out:\n"
+        "    try:\n"
+        "        ps = json.loads(urllib.request.urlopen('http://127.0.0.1:11434/api/ps', timeout=2).read().decode())\n"
+        "        out['ollama_ps'] = [{'name': m.get('name'), 'vram_gib': round(int(m.get('size_vram') or 0)/2**30, 1)} for m in (ps.get('models') or [])]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print('MONITOR_JSON ' + json.dumps(out, ensure_ascii=False))\n"
+    )
+    raw = remote_exec(session, code, timeout=45, tries=3)
+    parsed = extract_json_marker(raw, "MONITOR_JSON")
+    if not parsed:
+        raise RuntimeError(f"未能解析远端资源输出：\n{raw[-600:]}")
+    return parsed
+
+
+def _render_monitor_panel(session: str, data: dict[str, Any], usage_text: str) -> str:
+    now_s = time.strftime("%H:%M:%S")
+    lines = [
+        f"=== 📊 Colab 资源实时面板 | {session} | {now_s} ===",
+        f"GPU     : {data.get('gpu_name') or data.get('gpu_error') or '(unknown)'}",
+        (
+            f"系统 RAM: {_format_bar(data.get('ram_used_gib', 0), data.get('ram_total_gib', 0))}  "
+            f"{data.get('ram_used_gib', 0):5.1f} / {data.get('ram_total_gib', 0):5.1f} GiB"
+        ),
+        (
+            f"GPU RAM : {_format_bar(data.get('vram_used_gib', 0), data.get('vram_total_gib', 0))}  "
+            f"{data.get('vram_used_gib', 0):5.1f} / {data.get('vram_total_gib', 0):5.1f} GiB"
+        ),
+        (
+            f"GPU 算力: {_format_bar(data.get('gpu_util', 0), 100.0)}  "
+            f"{data.get('gpu_util', 0):4.0f}% | {data.get('gpu_temp', 0):.0f}°C | "
+            f"{data.get('power_w', 0):.0f}W / {data.get('power_limit_w', 0):.0f}W"
+        ),
+        (
+            f"磁盘空间: {_format_bar(data.get('disk_used_gib', 0), data.get('disk_total_gib', 0))}  "
+            f"{data.get('disk_used_gib', 0):5.1f} / {data.get('disk_total_gib', 0):5.1f} GiB (/content)"
+        ),
+    ]
+    if data.get("served_model"):
+        eng = "✅" if data.get("engine_alive") else "❌"
+        tun = "✅" if data.get("tunnel_alive") else "❌"
+        lines.append(
+            f"LLM 服务: 引擎({eng}) | 隧道({tun}) | 模型={data['served_model']} | {data.get('openai_base_url', '')}"
+        )
+    if data.get("slots"):
+        sl_parts = [
+            f"#{s['id']}:{'🔥忙' if s['busy'] else '空'}({int(s.get('n_ctx') or 0)//1024}K)"
+            for s in data["slots"]
+        ]
+        busy_cnt = sum(1 for s in data["slots"] if s["busy"])
+        lines.append(f"并发槽位: {busy_cnt}/{len(data['slots'])} 活跃 | " + "  ".join(sl_parts))
+    elif data.get("ollama_ps"):
+        ps_parts = [f"{m['name']} ({m['vram_gib']:.1f} GiB)" for m in data["ollama_ps"]]
+        lines.append(f"显存驻留: {', '.join(ps_parts)}")
+    if usage_text:
+        one_line = " | ".join(ln.strip() for ln in usage_text.splitlines() if ln.strip())
+        lines.append(f"算力计费: {one_line}")
+    return "\n".join(lines)
+
+
+def cmd_monitor(args: argparse.Namespace) -> int:
+    try:
+        session = _resolve_monitor_session(args.session)
+    except RuntimeError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    watch_sec = max(0, int(args.watch or 0))
+    tick = 0
+    usage_text = ""
+    try:
+        while True:
+            tick += 1
+            if tick == 1 or tick % 4 == 0:
+                _, usage_text = query_usage()
+            try:
+                data = _collect_remote_resources(session)
+            except Exception as exc:
+                if watch_sec <= 0:
+                    print(f"❌ 获取远端资源失败：{exc}", file=sys.stderr)
+                    return 1
+                print(f"\n⚠️ 刷新失败（{watch_sec}s 后重试）：{exc}", file=sys.stderr, flush=True)
+                time.sleep(watch_sec)
+                continue
+            panel = _render_monitor_panel(session, data, usage_text)
+            if watch_sec > 0:
+                print("\x1b[2J\x1b[H" + panel + f"\n\n(每 {watch_sec} 秒自动刷新，Ctrl+C 退出)", flush=True)
+                time.sleep(watch_sec)
+            else:
+                print(panel)
+                return 0
+    except KeyboardInterrupt:
+        print("\n⏹ 已退出监控。")
+        return 0
+
+
 def cmd_sessions(_args: argparse.Namespace) -> int:
     _, raw_sess = list_active_sessions()
     print("=== colab sessions ===")
@@ -819,6 +987,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--lines", type=int, default=60)
     p_log.set_defaults(func=cmd_logs)
 
+    p_mon = sub.add_parser("monitor", help="显示 Colab 网页同款资源使用率面板（RAM / GPU显存 / 算力功耗 / 磁盘 / 槽位）")
+    p_mon.add_argument("-s", "--session", default="", help="会话名（留空自动选中当前唯一 llm-* 会话）")
+    p_mon.add_argument("--watch", "-w", type=int, default=0, help="每隔 N 秒持续刷新（0=打印一次后退出）")
+    p_mon.set_defaults(func=cmd_monitor)
+
     p_ls = sub.add_parser("sessions", help="查看活跃 Colab 会话与算力消耗")
     p_ls.set_defaults(func=cmd_sessions)
 
@@ -835,6 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     ap = build_parser()
     args = ap.parse_args(argv)
     return int(args.func(args))
