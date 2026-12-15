@@ -1056,8 +1056,12 @@ alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
-num_parallel = int(OVERRIDE_NUM_PARALLEL) if int(OVERRIDE_NUM_PARALLEL) > 0 else int(cfg.get('num_parallel', 2))
+num_parallel = int(OVERRIDE_NUM_PARALLEL) if int(OVERRIDE_NUM_PARALLEL) > 0 else int(cfg.get('num_parallel', 1))
+num_batch = cfg.get('num_batch')
+ubatch_size = cfg.get('ubatch_size')
+kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
 temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
+top_p = cfg.get('top_p')
 repeat_penalty = (
     float(OVERRIDE_REPEAT_PENALTY)
     if float(OVERRIDE_REPEAT_PENALTY) > 0
@@ -1068,7 +1072,9 @@ print('=== 📋 当前所选预设信息 ===')
 print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios'])})")
 print(f"  目标卡型    : {cfg['gpu']} — {tier_info['label']} (参考 {tier_info['cu_per_hour']} CU/hr)")
 print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
-print(f"  上下文/并发 : {num_ctx} / {num_parallel} | 默认温度：{temperature} | repeat_penalty：{repeat_penalty}")
+batch_info = f"batch={num_batch}" + (f"/ub={ubatch_size}" if ubatch_size else "")
+print(f"  上下文/性能 : ctx={num_ctx} | 并发={num_parallel} | {batch_info} | KV={kv_cache_type}")
+print(f"  采样参数    : temp={temperature} | top_p={top_p} | repeat_penalty={repeat_penalty}")
 print(f"  最低资源    : 显存 >= {cfg['min_vram_gb']:.0f} GiB | 建议磁盘 >= {cfg['min_disk_gb']:.0f} GiB")
 print(f"  定位说明    : {cfg['description']}")
 print()
@@ -1126,7 +1132,11 @@ LLM_DEPLOY_CFG = {
     'alias': alias,
     'ctx': num_ctx,
     'num_parallel': num_parallel,
+    'num_batch': num_batch,
+    'ubatch_size': ubatch_size,
+    'kv_cache_type': kv_cache_type,
     'temperature': temperature,
+    'top_p': top_p,
     'repeat_penalty': repeat_penalty,
     'gpu_memory_utilization': 0.90,
     'tool_call_parser': cfg.get('tool_call_parser', ''),
@@ -1399,19 +1409,22 @@ tps = chunks / gen_s if chunks > 0 else 0.0
 print(f'\\n--- 测速结果：首字延迟 {ttft if ttft is not None else total_s:.2f}s | 总耗时 {total_s:.2f}s | {chunks} 分片 (~{tps:.1f} tok/s) ✅ ---')
 """)
 
-C4_LLM = code("""#@title ④（选用）定时监控＋GPU 保活：每 60 秒刷新状态并向模型发一条极短消息保持 GPU 活跃
-#@markdown 默认不停止，每分钟原地刷新一次状态并触发一次轻量模型推理（维持 Jupyter Kernel 与 GPU 活跃、防止权重卸载与闲置断线）。
+C4_LLM = code("""#@title ④（选用）定时监控＋无损 GPU 保活：每 60 秒刷新状态并保持 GPU 活跃（绝不冲毁 KV 缓存）
+#@markdown 默认不停止，每分钟原地刷新状态并执行无损 GPU 保活（维持 Jupyter Kernel 与 GPU 活跃、防止权重卸载与闲置断线）。
 #@markdown ⚠️ 监控期间会持续占用 Kernel 并消耗 GPU 计算单元；如需重跑上方单元格，请先按本格左侧 ⏹ 停止（不会关闭后台 LLM 与隧道）。
 INTERVAL_SECONDS = 60  #@param {type:"integer"}
 #@markdown 最长运行分钟数：`0` 表示默认不停止；填正整数（如 `120`）可在时间到时自动停止监控。
 MAX_MINUTES = 0  #@param {type:"integer"}
-#@markdown **每轮调用模型保活 GPU（推荐开启）**：每轮向模型发一条极短消息（`max_tokens=8`），保证 GPU 有真实计算活动且显存权重不卸载；若检测到 GPU 当前正在推理（利用率 ≥ 15%）则自动跳过本轮，避免抢占单并发队列。
+#@markdown **GPU 无损保活（强烈推荐开启）**：
+#@markdown - `cuda_pulse_safe`（默认，推荐）：Ollama 空载续期 `keep_alive` ＋ 独立子进程极轻量 CUDA 矩阵乘脉冲（0 残留显存、**绝不冲毁 OpenCode 的几十 K KV 前缀缓存**）；
+#@markdown - `model_ping`：向模型发一条极短对话（会覆盖单并发 KV 缓存槽，仅测试模型响应时选）。
 KEEP_GPU_WARM = True  #@param {type:"boolean"}
+KEEP_WARM_MODE = "cuda_pulse_safe"  #@param ["cuda_pulse_safe", "model_ping"]
 PING_PROMPT = "只回OK"  #@param {type:"string"}
 #@markdown 原地刷新输出（强烈建议开启，避免长时间累积输出导致浏览器卡死）。
 CLEAR_OUTPUT = True  #@param {type:"boolean"}
 
-import itertools, json, os, subprocess, time, urllib.error, urllib.request
+import itertools, json, os, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 try:
@@ -1435,16 +1448,55 @@ def _pid_alive(pid):
     except OSError:
         return False
 
-def _query_gpu_util():
+def _query_gpu_stats():
     try:
         p = subprocess.run(
-            ['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'],
+            ['nvidia-smi', '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'],
             capture_output=True, text=True, timeout=10,
         )
-        first = (p.stdout or '').strip().splitlines()[0].strip()
-        return int(float(first))
+        parts = [x.strip() for x in (p.stdout or '').strip().splitlines()[0].split(',')]
+        return int(float(parts[0])), int(float(parts[1]))
     except Exception:
-        return 0
+        return 0, 0
+
+def _refresh_ollama_keepalive(model_name, keep_alive='60m'):
+    # Empty prompt /api/generate ONLY refreshes keep_alive timer in Ollama without touching the KV prompt cache slot!
+    req = urllib.request.Request(
+        'http://127.0.0.1:11434/api/generate',
+        data=json.dumps({'model': model_name, 'keep_alive': keep_alive}).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST',
+    )
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        return True, (time.monotonic() - t0) * 1000.0, 'keep_alive 已续期（KV 缓存无损）'
+    except Exception as exc:
+        return False, (time.monotonic() - t0) * 1000.0, str(exc)
+
+def _run_cuda_pulse_subprocess():
+    # Isolated 1s subprocess so PyTorch CUDA context is 100% freed on exit (0 MB resident VRAM overhead).
+    code_str = (
+        "import torch; "
+        "assert torch.cuda.is_available(); "
+        "a=torch.randn((2048,2048),device='cuda',dtype=torch.float16); "
+        "b=torch.randn((2048,2048),device='cuda',dtype=torch.float16); "
+        "[a @ b for _ in range(6)]; "
+        "torch.cuda.synchronize()"
+    )
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [sys.executable, '-c', code_str],
+            capture_output=True, text=True, timeout=25,
+        )
+        ms = (time.monotonic() - t0) * 1000.0
+        if proc.returncode == 0:
+            return True, ms, '独立子进程 TensorCore 脉冲完成（0 MB 残留显存 / KV 缓存 100% 保留）'
+        return False, ms, (proc.stderr or proc.stdout).strip()[-120:]
+    except Exception as exc:
+        return False, (time.monotonic() - t0) * 1000.0, str(exc)
 
 def _ping_model(local_port, model_name, api_key, prompt_text):
     url = f'http://127.0.0.1:{local_port}/v1/chat/completions'
@@ -1490,7 +1542,8 @@ def _render_once(tick):
     if CLEAR_OUTPUT and clear_output is not None:
         clear_output(wait=True)
     print(f'=== ⏱ Colab LLM 定时监控｜第 {tick} 次刷新｜{now_str} ===')
-    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str} | GPU保活：{"开" if KEEP_GPU_WARM else "关"}')
+    warm_label = f'开({KEEP_WARM_MODE})' if KEEP_GPU_WARM else '关'
+    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str} | GPU保活：{warm_label}')
     st = json.loads(STATE_PATH.read_text(encoding='utf-8')) if STATE_PATH.is_file() else {}
     cfg = json.loads(CFG_PATH.read_text(encoding='utf-8')) if CFG_PATH.is_file() else {}
     eng_ok = _pid_alive(st.get('engine_pid'))
@@ -1498,9 +1551,10 @@ def _render_once(tick):
     prx_pid = st.get('auth_proxy_pid')
     prx_str = ('✅' if _pid_alive(prx_pid) else '❌') if prx_pid else '原生鉴权'
     served_model = str(st.get('served_model') or cfg.get('alias') or cfg.get('model') or '')
+    engine_name = str(st.get('engine') or cfg.get('engine') or 'ollama')
     print(f"后台进程：引擎({'✅' if eng_ok else '❌'}) | 鉴权反代({prx_str}) | Cloudflare 隧道({'✅' if tun_ok else '❌'})")
     print(f"OpenAI Base URL : {st.get('openai_base_url') or '(未就绪)'}")
-    print(f"Served Model    : {served_model}")
+    print(f"Served Model    : {served_model} (引擎={engine_name} | KV={cfg.get('kv_cache_type', 'q8_0')} | batch={cfg.get('num_batch', 512)})")
 
     local_port = int(st.get('local_port') or 11435)
     api_key = str(cfg.get('api_key') or '')
@@ -1519,15 +1573,29 @@ def _render_once(tick):
         print(f'本地 API 探活    : ❌ 失败 ({exc})')
 
     if KEEP_GPU_WARM and api_ok and served_model:
-        gpu_util = _query_gpu_util()
-        if gpu_util >= 15:
-            print(f'GPU 保活推理     : ⚡ GPU 当前活跃 ({gpu_util}%)，本轮跳过避免抢占队列')
-        else:
-            ok, ms, info = _ping_model(local_port, served_model, api_key, PING_PROMPT)
-            if ok:
-                print(f'GPU 保活推理     : ✅ HTTP 200 ({ms:.0f} ms) | 回复: {info!r}')
+        gpu_util, free_mib = _query_gpu_stats()
+        if KEEP_WARM_MODE == 'cuda_pulse_safe':
+            notes = []
+            if engine_name == 'ollama':
+                ok_ka, ms_ka, msg_ka = _refresh_ollama_keepalive(served_model, str(cfg.get('keep_alive') or '60m'))
+                notes.append(f"Ollama续期({'✅' if ok_ka else '⚠️'} {ms_ka:.0f}ms)")
+            if gpu_util >= 15:
+                notes.append(f'GPU正忙({gpu_util}%)跳过脉冲')
+            elif free_mib >= 1536:
+                ok_p, ms_p, msg_p = _run_cuda_pulse_subprocess()
+                notes.append(f"CUDA无损脉冲({'✅' if ok_p else '⚠️'} {ms_p:.0f}ms, 0MB残留/不冲KV)")
             else:
-                print(f'GPU 保活推理     : ⚠️ 失败 ({ms:.0f} ms): {info}')
+                notes.append(f'空闲显存{free_mib}MiB<1.5GiB跳过脉冲')
+            print('GPU 无损保活     : ' + ' | '.join(notes))
+        else:
+            if gpu_util >= 15:
+                print(f'GPU 保活推理     : ⚡ GPU 当前活跃 ({gpu_util}%)，本轮跳过避免抢占队列')
+            else:
+                ok, ms, info = _ping_model(local_port, served_model, api_key, PING_PROMPT)
+                if ok:
+                    print(f'GPU 保活推理     : ✅ HTTP 200 ({ms:.0f} ms) | 回复: {info!r}')
+                else:
+                    print(f'GPU 保活推理     : ⚠️ 失败 ({ms:.0f} ms): {info}')
 
     print('\\n=== GPU 状态（nvidia-smi）===')
     try:
@@ -2610,13 +2678,19 @@ alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
+num_batch = cfg.get('num_batch')
+ubatch_size = cfg.get('ubatch_size')
+kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
 temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
+top_p = cfg.get('top_p')
 repeat_penalty = cfg.get('repeat_penalty')
 
 print('=== 📋 当前所选 80G 满血 LLM 预设 ===')
 print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios'])})")
 print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
-print(f"  上下文/并发 : {num_ctx} / 1 | 温度：{temperature} | repeat_penalty：{repeat_penalty} | 保活：{OLLAMA_KEEP_ALIVE}")
+batch_info = f"batch={num_batch}" + (f"/ub={ubatch_size}" if ubatch_size else "")
+print(f"  上下文/性能 : ctx={num_ctx} | 并发=1 | {batch_info} | KV={kv_cache_type} | 保活={OLLAMA_KEEP_ALIVE}")
+print(f"  采样参数    : temp={temperature} | top_p={top_p} | repeat_penalty={repeat_penalty}")
 print(f"  定位说明    : {cfg['description']}")
 if engine == 'llamacpp':
     print('  ⚠️ 提示：该预设使用 llama.cpp（分片 GGUF），运行期间会常驻显存，跑 H3 视频前请在 ⑨ 勾选 STOP_LLM 释放显存。')
@@ -2667,7 +2741,11 @@ LLM_DEPLOY_CFG = {
     'alias': alias,
     'ctx': num_ctx,
     'num_parallel': 1,
+    'num_batch': num_batch,
+    'ubatch_size': ubatch_size,
+    'kv_cache_type': kv_cache_type,
     'temperature': temperature,
+    'top_p': top_p,
     'repeat_penalty': repeat_penalty,
     'keep_alive': OLLAMA_KEEP_ALIVE,
     'skip_warmup': not bool(PREWARM_LLM),
@@ -2863,14 +2941,14 @@ tps = chunks / max(0.01, tot - (ttft or tot)) if chunks else 0.0
 print(f'\\n--- 首字 {ttft if ttft is not None else tot:.2f}s | 总耗时 {tot:.2f}s | {chunks} 分片 (~{tps:.1f} tok/s) ✅ ---')
 """)
 
-C8_DUAL_WATCH = code("""#@title ⑧ 统一 60 秒定时监控（双服务状态 + GPU 利用率/显存 + 排队守卫状态）
-#@markdown 默认关闭 `KEEP_LLM_WARM`（以免跑 H3 视频时每分钟把 LLM 顶回显存）；纯用 LLM 时可勾选开启，检测到 GPU ≥ 15% 或 ComfyUI 有任务会自动跳过。
+C8_DUAL_WATCH = code("""#@title ⑧ 统一 60 秒定时监控（双服务状态 + GPU 利用率/显存 + 排队守卫 + 无损保活）
+#@markdown 默认关闭 `KEEP_LLM_WARM`（以免跑 H3 视频时每分钟把 LLM 顶回显存）；纯用 LLM 时可勾选开启，采用 **Ollama 空载续期 ＋ 子进程 CUDA 脉冲（绝不冲毁 KV 缓存）**，检测到 GPU ≥ 15% 或 ComfyUI 有任务会自动跳过。
 INTERVAL_SECONDS = 60  #@param {type:"integer"}
 MAX_MINUTES = 0  #@param {type:"integer"}
 KEEP_LLM_WARM = False  #@param {type:"boolean"}
 CLEAR_OUTPUT = True  #@param {type:"boolean"}
 
-import itertools, json, os, subprocess, time, urllib.request
+import itertools, json, os, subprocess, sys, time, urllib.request
 from pathlib import Path
 try:
     from IPython.display import clear_output
@@ -2925,19 +3003,30 @@ def _render_once(tick):
             pass
         if KEEP_LLM_WARM and not h3_busy and st.get('served_model'):
             try:
-                u = int(float(subprocess.run(['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5).stdout.strip().splitlines()[0]))
+                smi = subprocess.run(
+                    ['nvidia-smi', '--query-gpu=utilization.gpu,memory.free', '--format=csv,noheader,nounits'],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.strip().splitlines()[0].split(',')
+                u, free_mib = int(float(smi[0])), int(float(smi[1]))
                 if u < 15:
-                    key = str(cfg.get('api_key') or '')
-                    hdrs = {'Content-Type': 'application/json', **({'Authorization': f'Bearer {key}'} if key else {})}
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{int(st.get('local_port') or 11435)}/v1/chat/completions",
-                        data=json.dumps({'model': st.get('served_model'), 'messages': [{'role': 'user', 'content': '只回OK'}], 'max_tokens': 4, 'temperature': 0, 'reasoning_effort': 'none'}).encode(),
-                        headers=hdrs, method='POST',
-                    )
-                    urllib.request.urlopen(req, timeout=30).read()
-                    print('   LLM 保活探针   : ✅ 已触发')
+                    notes = []
+                    if (st.get('engine') or cfg.get('engine') or 'ollama') == 'ollama':
+                        req = urllib.request.Request(
+                            'http://127.0.0.1:11434/api/generate',
+                            data=json.dumps({'model': st.get('served_model'), 'keep_alive': str(cfg.get('keep_alive') or '15m')}).encode(),
+                            headers={'Content-Type': 'application/json'}, method='POST',
+                        )
+                        urllib.request.urlopen(req, timeout=15).read()
+                        notes.append('Ollama空载续期✅(不冲KV)')
+                    if free_mib >= 1536:
+                        p = subprocess.run(
+                            [sys.executable, '-c', "import torch; a=torch.randn((2048,2048),device='cuda',dtype=torch.float16); b=torch.randn((2048,2048),device='cuda',dtype=torch.float16); [a@b for _ in range(6)]; torch.cuda.synchronize()"],
+                            capture_output=True, text=True, timeout=25,
+                        )
+                        notes.append('CUDA脉冲✅(0MB残留)' if p.returncode == 0 else 'CUDA脉冲⚠️')
+                    print('   GPU 无损保活   : ' + ' | '.join(notes))
             except Exception as e:
-                print('   LLM 保活探针   : ⚠️', e)
+                print('   GPU 无损保活   : ⚠️', e)
     else:
         print('LLM API          : 未启动')
 

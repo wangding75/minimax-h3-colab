@@ -121,6 +121,10 @@ class PresetAndSpecTests(unittest.TestCase):
                 self.assertTrue(cfg["model"])
                 self.assertGreaterEqual(int(cfg["num_ctx"]), 40960)
                 self.assertEqual(int(cfg["num_parallel"]), 1)
+                self.assertGreaterEqual(int(cfg["num_batch"]), 1024)
+                self.assertIn(cfg["kv_cache_type"], ("f16", "q8_0", "q4_0"))
+                self.assertGreater(float(cfg["top_p"]), 0.0)
+                self.assertLessEqual(float(cfg["top_p"]), 1.0)
                 self.assertGreaterEqual(float(cfg["min_vram_gb"]), 20.0)
                 pair = (cfg["gpu"], cfg["model"])
                 self.assertNotIn(pair, seen_gpu_model, f"Duplicate (gpu, model) pair: {pair}")
@@ -132,16 +136,30 @@ class PresetAndSpecTests(unittest.TestCase):
                 matches = presets.list_presets(scenario=sc, gpu=gpu)
                 self.assertGreaterEqual(len(matches), 1, f"Missing preset for ({sc}, {gpu})")
 
-        # Verify key A100 80G RE/Code & Q4/Q8 Gemma4 presets enforce >=74 GiB where needed
+        # Verify key A100 80G RE/Code & Q4/Q8 Gemma4 presets enforce >=74 GiB and best quants/KV/sampling
         self.assertEqual(presets.get_preset("a100-gemma4-unc")["min_vram_gb"], 38.0)
         self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["min_vram_gb"], 74.0)
+        self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["kv_cache_type"], "f16")
         self.assertEqual(presets.get_preset("a100-80g-kimi-dev-72b-unc")["min_vram_gb"], 74.0)
         self.assertEqual(presets.get_preset("a100-80g-deepseek-70b-unc")["min_vram_gb"], 74.0)
+        self.assertTrue(presets.get_preset("a100-80g-deepseek-70b-unc")["model"].endswith(":Q5_K_S"))
+        self.assertAlmostEqual(presets.get_preset("a100-80g-deepseek-70b-unc")["temperature"], 0.6)
         self.assertEqual(presets.get_preset("a100-80g-llama-70b-unc")["min_vram_gb"], 74.0)
+        self.assertTrue(presets.get_preset("a100-80g-llama-70b-unc")["model"].endswith(":Q5_K_S"))
         self.assertEqual(presets.get_preset("a100-80g-coder-unc")["min_vram_gb"], 74.0)
+        self.assertTrue(presets.get_preset("a100-80g-coder-unc")["model"].endswith(":Q4_K_L"))
         self.assertEqual(presets.get_preset("a100-80g-devstral-unc")["min_vram_gb"], 74.0)
+        self.assertEqual(
+            presets.get_preset("a100-80g-devstral-unc")["model"],
+            "hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-GGUF:Q8_0",
+        )
+        self.assertEqual(presets.get_preset("a100-80g-devstral-unc")["kv_cache_type"], "f16")
         self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["engine"], "llamacpp")
+        self.assertTrue(presets.get_preset("a100-80g-gpt-oss-unc")["model"].endswith(":MXFP4_MOE"))
+        self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["kv_cache_type"], "f16")
+        self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["ubatch_size"], 2048)
         self.assertEqual(presets.get_preset("g4-gpt-oss-unc")["engine"], "llamacpp")
+        self.assertTrue(presets.get_preset("g4-gpt-oss-unc")["model"].endswith(":MXFP4_MOE"))
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()
@@ -173,10 +191,13 @@ class PresetAndSpecTests(unittest.TestCase):
                 compile(cell["source"], f"{nb_name}:code{idx}", "exec")
 
         llm_nb = json.loads((DIR.parent.parent / "Colab_LLM_API.ipynb").read_text(encoding="utf-8"))
-        c1_src = [c for c in llm_nb["cells"] if c.get("cell_type") == "code"][0]["source"]
+        llm_codes = [c["source"] for c in llm_nb["cells"] if c.get("cell_type") == "code"]
+        c1_src = llm_codes[0]
         for preset_name, cfg in presets.PRESETS.items():
             gpu_tag = f"{cfg['gpu']}(80G)" if (cfg["gpu"] == "A100" and float(cfg.get("min_vram_gb", 0)) >= 70) else cfg["gpu"]
             self.assertIn(f'"{preset_name} | {gpu_tag} | {cfg["model"]} ', c1_src)
+        self.assertIn("cuda_pulse_safe", llm_codes[3])
+        self.assertIn("_refresh_ollama_keepalive", llm_codes[3])
 
 
 class AuthProxyTests(unittest.TestCase):

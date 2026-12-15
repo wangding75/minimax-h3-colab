@@ -528,6 +528,7 @@ def _ollama_warmup_model(
     state: DeployState,
     *,
     base_url: str = "http://127.0.0.1:11434",
+    keep_alive: str = "60m",
     timeout: int = 300,
 ) -> None:
     """Pre-load model + full KV cache into GPU VRAM locally (prevents first-call Cloudflare 524)."""
@@ -539,7 +540,7 @@ def _ollama_warmup_model(
             "model": model,
             "prompt": "hi",
             "stream": False,
-            "keep_alive": "60m",
+            "keep_alive": keep_alive or "60m",
             "options": {"num_predict": 1},
         }
     ).encode("utf-8")
@@ -732,13 +733,17 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
         stop_pid(old_proxy)
 
     keep_alive = str(getattr(args, "keep_alive", "") or "60m").strip() or "60m"
+    kv_type = str(getattr(args, "kv_cache_type", "") or "q8_0").strip().lower() or "q8_0"
+    if kv_type not in ("f16", "q8_0", "q4_0"):
+        kv_type = "q8_0"
+    num_batch = int(getattr(args, "num_batch", 0) or 0)
     env = dict(os.environ)
     env.update(
         {
             "OLLAMA_HOST": "127.0.0.1:11434",
             "OLLAMA_ORIGINS": "*",
             "OLLAMA_FLASH_ATTENTION": "1",
-            "OLLAMA_KV_CACHE_TYPE": "q8_0",
+            "OLLAMA_KV_CACHE_TYPE": kv_type,
             "OLLAMA_KEEP_ALIVE": keep_alive,
             "OLLAMA_MAX_LOADED_MODELS": "1",
             "OLLAMA_NUM_PARALLEL": str(args.num_parallel),
@@ -751,7 +756,9 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
         state.log(f"Ollama 模型缓存目录：{models_dir}")
 
     state.save(stage="starting_ollama")
-    state.log("启动 Ollama 后台服务（已开启 FlashAttention + KV Cache Q8_0）...")
+    state.log(
+        f"启动 Ollama 后台服务（FlashAttention=1 | KV Cache={kv_type} | parallel={args.num_parallel} | keep_alive={keep_alive}）..."
+    )
     eng_fh = state.engine_log.open("a", encoding="utf-8")
     eng_proc = subprocess.Popen(
         ["ollama", "serve"],
@@ -780,17 +787,23 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
         "PARAMETER num_predict -1",
         f"PARAMETER temperature {float(args.temperature)}",
     ]
+    if num_batch > 0:
+        modelfile_lines.append(f"PARAMETER num_batch {num_batch}")
+    if getattr(args, "top_p", None) is not None:
+        modelfile_lines.append(f"PARAMETER top_p {float(args.top_p)}")
     if args.repeat_penalty is not None:
         modelfile_lines.append(f"PARAMETER repeat_penalty {float(args.repeat_penalty)}")
     mf_path = state.work_dir / "Modelfile"
     mf_path.write_text("\n".join(modelfile_lines) + "\n", encoding="utf-8")
     state.save(stage="creating_alias")
+    batch_note = f", num_batch={num_batch}" if num_batch > 0 else ""
     state.log(
-        f"创建满血上下文衍生模型 {served_model} (num_ctx={args.ctx}, num_predict=-1, parallel={args.num_parallel}, temp={args.temperature})..."
+        f"创建满血上下文衍生模型 {served_model} "
+        f"(num_ctx={args.ctx}, num_predict=-1{batch_note}, kv={kv_type}, parallel={args.num_parallel}, temp={args.temperature})..."
     )
     _run_logged(["ollama", "create", served_model, "-f", str(mf_path)], state, env=env, timeout=300)
     if not getattr(args, "skip_warmup", False):
-        _ollama_warmup_model(served_model, state)
+        _ollama_warmup_model(served_model, state, keep_alive=keep_alive)
 
     expose_port = 11434
     proxy_pid: int | None = None
@@ -902,23 +915,46 @@ def _deploy_vllm(args: argparse.Namespace, state: DeployState, drive_root: Path 
     return port, args.model, eng_proc.pid, None
 
 
+def _detect_cuda_arch_tag() -> tuple[str, str]:
+    """Return (cmake_cuda_arch, cache_tag), e.g. ('80', 'sm80') on A100 or ('native', 'native')."""
+    try:
+        probe = check_gpu.probe_gpu_and_system("/content")
+        gpu = probe.get("gpu") or {}
+        cc = gpu.get("compute_cap")
+        if cc is not None:
+            major_minor = f"{float(cc):.1f}".split(".")
+            if len(major_minor) == 2 and major_minor[0].isdigit() and major_minor[1].isdigit():
+                arch = f"{int(major_minor[0])}{int(major_minor[1])}"
+                return arch, f"sm{arch}"
+    except Exception:
+        pass
+    return "native", "native"
+
+
 def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
     state.save(stage="installing_llamacpp")
+    cmake_arch, arch_tag = _detect_cuda_arch_tag()
     bin_path = shutil.which("llama-server")
     local_bin = Path("/content/llama.cpp/build/bin/llama-server")
-    drive_bin = (drive_root / "colab_llm_bin" / "llama-server") if drive_root is not None else None
+    drive_bin = (
+        (drive_root / "colab_llm_bin" / f"llama-server-{arch_tag}-fa")
+        if drive_root is not None
+        else None
+    )
 
     if not bin_path and local_bin.is_file():
         bin_path = str(local_bin)
     if not bin_path and drive_bin is not None and drive_bin.is_file():
-        state.log(f"从 Google Drive 缓存复用 llama-server：{drive_bin}")
+        state.log(f"从 Google Drive 缓存复用 GPU 特化 llama-server ({arch_tag})：{drive_bin}")
         local_bin.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(drive_bin, local_bin)
         local_bin.chmod(0o755)
         bin_path = str(local_bin)
 
     if not bin_path:
-        state.log("克隆并编译 CUDA 版 llama.cpp (llama-server，首次约 5–8 分钟)...")
+        state.log(
+            f"克隆并编译 CUDA 特化版 llama.cpp (arch={cmake_arch}, FA_ALL_QUANTS=ON, CUDA_F16=ON，首次约 3–6 分钟)..."
+        )
         _ensure_apt_packages(["libcurl4-openssl-dev"], state)
         _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], state, timeout=180)
         if not Path("/content/llama.cpp").exists():
@@ -936,6 +972,9 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
                 "/content/llama.cpp/build",
                 "-DGGML_CUDA=ON",
                 "-DLLAMA_CURL=ON",
+                f"-DCMAKE_CUDA_ARCHITECTURES={cmake_arch}",
+                "-DGGML_CUDA_FA_ALL_QUANTS=ON",
+                "-DGGML_CUDA_F16=ON",
             ],
             state,
             timeout=300,
@@ -956,11 +995,14 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         if drive_bin is not None and local_bin.is_file():
             drive_bin.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(local_bin, drive_bin)
-            state.log(f"已缓存 llama-server 二进制到 Google Drive：{drive_bin}")
+            state.log(f"已缓存 GPU 特化 llama-server 二进制到 Google Drive：{drive_bin}")
 
     old_eng = state.data.get("engine_pid")
     if isinstance(old_eng, int):
         stop_pid(old_eng)
+    old_proxy = state.data.get("auth_proxy_pid")
+    if isinstance(old_proxy, int):
+        stop_pid(old_proxy)
 
     env = dict(os.environ)
     if args.hf_token:
@@ -973,6 +1015,11 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     port = 8080
     hf_model = normalize_hf_repo_arg(args.model)
     num_par = max(1, int(args.num_parallel or 1))
+    kv_type = str(getattr(args, "kv_cache_type", "") or "q8_0").strip().lower() or "q8_0"
+    if kv_type not in ("f16", "q8_0", "q4_0"):
+        kv_type = "q8_0"
+    num_batch = max(512, int(getattr(args, "num_batch", 0) or 4096))
+    ubatch = max(512, min(num_batch, int(getattr(args, "ubatch_size", 0) or 2048)))
     cmd = [
         bin_path,
         "-hf",
@@ -990,24 +1037,33 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         "-np",
         str(num_par),
         "-b",
-        "2048",
+        str(num_batch),
         "-ub",
-        "512",
+        str(ubatch),
         "-fa",
         "on",
         "--cache-type-k",
-        "q8_0",
+        kv_type,
         "--cache-type-v",
-        "q8_0",
+        kv_type,
+        "--temp",
+        str(float(args.temperature)),
         "--jinja",
     ]
+    if getattr(args, "top_p", None) is not None:
+        cmd.extend(["--top-p", str(float(args.top_p))])
+    if args.repeat_penalty is not None:
+        cmd.extend(["--repeat-penalty", str(float(args.repeat_penalty))])
     if args.api_key:
         cmd.extend(["--api-key", args.api_key])
     if args.alias:
         cmd.extend(["--alias", args.alias])
 
     state.save(stage="starting_llamacpp")
-    state.log(f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par}, flash-attn=on, KV=q8_0)...")
+    state.log(
+        f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par}, "
+        f"b={num_batch}, ub={ubatch}, flash-attn=on, KV={kv_type})..."
+    )
     eng_fh = state.engine_log.open("a", encoding="utf-8")
     eng_proc = subprocess.Popen(
         cmd,
@@ -1048,8 +1104,16 @@ def _apply_preset_defaults(args: argparse.Namespace) -> None:
         args.ctx = int(p["num_ctx"])
     if args.num_parallel is None and "num_parallel" in p:
         args.num_parallel = int(p["num_parallel"])
+    if args.num_batch is None and "num_batch" in p:
+        args.num_batch = int(p["num_batch"])
+    if args.ubatch_size is None and "ubatch_size" in p:
+        args.ubatch_size = int(p["ubatch_size"])
+    if not args.kv_cache_type and p.get("kv_cache_type"):
+        args.kv_cache_type = str(p["kv_cache_type"]).strip().lower()
     if args.temperature is None:
         args.temperature = float(p["temperature"])
+    if args.top_p is None and "top_p" in p:
+        args.top_p = float(p["top_p"])
     if args.repeat_penalty is None and "repeat_penalty" in p:
         args.repeat_penalty = float(p["repeat_penalty"])
     if args.min_vram_gb <= 0:
@@ -1176,9 +1240,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", default="", help="Model name (Ollama tag, HF repo for vLLM, or HF repo:quant for llama.cpp)")
     ap.add_argument("--alias", default="", help="Served model alias (used for Ollama Modelfile / llama.cpp)")
     ap.add_argument("--ctx", type=int, default=None, help="Context window (num_ctx / max-model-len)")
-    ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama Modelfile")
-    ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama Modelfile")
+    ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama/llama-server")
+    ap.add_argument("--top-p", type=float, default=None, help="Optional top_p sampling parameter")
+    ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama/llama-server")
     ap.add_argument("--num-parallel", type=int, default=None, help="OLLAMA_NUM_PARALLEL (default from preset or 1)")
+    ap.add_argument("--num-batch", type=int, default=None, help="Prefill batch size (Ollama num_batch / llama-server -b)")
+    ap.add_argument("--ubatch-size", type=int, default=None, help="Physical micro-batch size for llama-server (-ub)")
+    ap.add_argument(
+        "--kv-cache-type",
+        default="",
+        choices=("", "f16", "q8_0", "q4_0"),
+        help="KV cache precision (f16 lossless on VRAM-abundant GPUs, or q8_0/q4_0)",
+    )
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization")
     ap.add_argument("--tool-call-parser", default="", help="vLLM --tool-call-parser (e.g. hermes, mistral)")
     ap.add_argument("--quantization", default="", help="vLLM --quantization (e.g. awq, fp8)")
