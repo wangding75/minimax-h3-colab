@@ -120,7 +120,8 @@ class PresetAndSpecTests(unittest.TestCase):
                 self.assertIn(cfg["engine"], presets.ALLOWED_ENGINES)
                 self.assertTrue(cfg["model"])
                 self.assertGreaterEqual(int(cfg["num_ctx"]), 40960)
-                self.assertEqual(int(cfg["num_parallel"]), 1)
+                self.assertGreaterEqual(int(cfg["num_parallel"]), 0)
+                self.assertNotEqual(int(cfg["num_parallel"]), 1, f"{name} should not hardcode num_parallel=1")
                 self.assertGreaterEqual(int(cfg["num_batch"]), 1024)
                 self.assertIn(cfg["kv_cache_type"], ("f16", "q8_0", "q4_0"))
                 self.assertGreater(float(cfg["top_p"]), 0.0)
@@ -139,7 +140,7 @@ class PresetAndSpecTests(unittest.TestCase):
         # Verify key A100 80G RE/Code & Q4/Q8 Gemma4 presets enforce >=74 GiB and best quants/KV/sampling
         self.assertEqual(presets.get_preset("a100-gemma4-unc")["min_vram_gb"], 38.0)
         self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["min_vram_gb"], 74.0)
-        self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["kv_cache_type"], "f16")
+        self.assertEqual(presets.get_preset("a100-gemma4-unc-q8")["num_parallel"], 0)
         self.assertEqual(presets.get_preset("a100-80g-kimi-dev-72b-unc")["min_vram_gb"], 74.0)
         self.assertEqual(presets.get_preset("a100-80g-deepseek-70b-unc")["min_vram_gb"], 74.0)
         self.assertTrue(presets.get_preset("a100-80g-deepseek-70b-unc")["model"].endswith(":Q5_K_S"))
@@ -153,7 +154,7 @@ class PresetAndSpecTests(unittest.TestCase):
             presets.get_preset("a100-80g-devstral-unc")["model"],
             "hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-GGUF:Q8_0",
         )
-        self.assertEqual(presets.get_preset("a100-80g-devstral-unc")["kv_cache_type"], "f16")
+        self.assertEqual(presets.get_preset("a100-80g-devstral-unc")["num_parallel"], 2)
         self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["engine"], "llamacpp")
         self.assertTrue(presets.get_preset("a100-80g-gpt-oss-unc")["model"].endswith(":MXFP4_MOE"))
         self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["kv_cache_type"], "f16")
@@ -168,7 +169,7 @@ class PresetAndSpecTests(unittest.TestCase):
         self.assertEqual(spec["gpu"], "L4")
         self.assertEqual(spec["engine"], "ollama")
         self.assertEqual(spec["num_ctx"], 24576)
-        self.assertEqual(spec["num_parallel"], 1)
+        self.assertEqual(spec["num_parallel"], 0)
         self.assertAlmostEqual(spec["temperature"], 0.1)
 
         override_par = parser.parse_args(["start", "--preset", "l4-re-code", "--num-parallel", "2"])

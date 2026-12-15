@@ -737,6 +737,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     if kv_type not in ("f16", "q8_0", "q4_0"):
         kv_type = "q8_0"
     num_batch = int(getattr(args, "num_batch", 0) or 0)
+    num_par = int(getattr(args, "num_parallel", 0) or 0)
     env = dict(os.environ)
     env.update(
         {
@@ -746,9 +747,13 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
             "OLLAMA_KV_CACHE_TYPE": kv_type,
             "OLLAMA_KEEP_ALIVE": keep_alive,
             "OLLAMA_MAX_LOADED_MODELS": "1",
-            "OLLAMA_NUM_PARALLEL": str(args.num_parallel),
         }
     )
+    if num_par > 0:
+        env["OLLAMA_NUM_PARALLEL"] = str(num_par)
+    else:
+        env.pop("OLLAMA_NUM_PARALLEL", None)
+    par_label = str(num_par) if num_par > 0 else "auto(不限制)"
     if drive_root is not None:
         models_dir = drive_root / "ollama_models"
         models_dir.mkdir(parents=True, exist_ok=True)
@@ -757,7 +762,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
 
     state.save(stage="starting_ollama")
     state.log(
-        f"启动 Ollama 后台服务（FlashAttention=1 | KV Cache={kv_type} | parallel={args.num_parallel} | keep_alive={keep_alive}）..."
+        f"启动 Ollama 后台服务（FlashAttention=1 | KV Cache={kv_type} | parallel={par_label} | keep_alive={keep_alive}）..."
     )
     eng_fh = state.engine_log.open("a", encoding="utf-8")
     eng_proc = subprocess.Popen(
@@ -799,7 +804,7 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
     batch_note = f", num_batch={num_batch}" if num_batch > 0 else ""
     state.log(
         f"创建满血上下文衍生模型 {served_model} "
-        f"(num_ctx={args.ctx}, num_predict=-1{batch_note}, kv={kv_type}, parallel={args.num_parallel}, temp={args.temperature})..."
+        f"(num_ctx={args.ctx}, num_predict=-1{batch_note}, kv={kv_type}, parallel={par_label}, temp={args.temperature})..."
     )
     _run_logged(["ollama", "create", served_model, "-f", str(mf_path)], state, env=env, timeout=300)
     if not getattr(args, "skip_warmup", False):
@@ -1014,7 +1019,8 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
 
     port = 8080
     hf_model = normalize_hf_repo_arg(args.model)
-    num_par = max(1, int(args.num_parallel or 1))
+    raw_par = int(getattr(args, "num_parallel", 0) or 0)
+    num_par = raw_par if raw_par > 0 else 4
     kv_type = str(getattr(args, "kv_cache_type", "") or "q8_0").strip().lower() or "q8_0"
     if kv_type not in ("f16", "q8_0", "q4_0"):
         kv_type = "q8_0"
@@ -1036,6 +1042,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         "-1",
         "-np",
         str(num_par),
+        "--kv-unified",
         "-b",
         str(num_batch),
         "-ub",
@@ -1061,7 +1068,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
 
     state.save(stage="starting_llamacpp")
     state.log(
-        f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par}, "
+        f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par} unified-KV, "
         f"b={num_batch}, ub={ubatch}, flash-attn=on, KV={kv_type})..."
     )
     eng_fh = state.engine_log.open("a", encoding="utf-8")
@@ -1243,7 +1250,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama/llama-server")
     ap.add_argument("--top-p", type=float, default=None, help="Optional top_p sampling parameter")
     ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama/llama-server")
-    ap.add_argument("--num-parallel", type=int, default=None, help="OLLAMA_NUM_PARALLEL (default from preset or 1)")
+    ap.add_argument("--num-parallel", type=int, default=None, help="Concurrency slots (0=auto/unrestricted; >0=explicit)")
     ap.add_argument("--num-batch", type=int, default=None, help="Prefill batch size (Ollama num_batch / llama-server -b)")
     ap.add_argument("--ubatch-size", type=int, default=None, help="Physical micro-batch size for llama-server (-ub)")
     ap.add_argument(
@@ -1316,7 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.ctx is None:
         args.ctx = 32768
     if args.num_parallel is None:
-        args.num_parallel = 1
+        args.num_parallel = 0
     if args.temperature is None:
         args.temperature = 0.2
 

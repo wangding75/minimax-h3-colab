@@ -25,25 +25,25 @@
 | `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
 | `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设去重与全覆盖校验） |
 
-## 15 套满血预设（全系 1 并发 + 高吞吐 Prefill `num_batch` + 无损 `f16`/`q8_0` KV + 最佳验证量化）
+## 15 套满血预设（取消人为单并发限制 · 自动多并发 / 共享 KV 池 · 高吞吐 `num_batch`）
 
-| 预设名 | 适用场景 | 卡型（显存） | 引擎 | 模型（均经 HF 实测校验） | 上下文 / KV / Batch | 说明 |
+| 预设名 | 适用场景 | 卡型（显存） | 引擎 | 模型（均经 HF 实测校验） | 上下文 / 并发 / KV / Batch | 说明 |
 |---|---|---|---|---|---|---|
-| `l4-re-code` | `re` + `code` | `L4` (20G) | ollama | `qwen3-coder:30b` | 48K / `q8_0` / 1024 | L4 逆向 + Code 首选 |
-| `l4-writing` | `writing` | `L4` (20G) | ollama | `qwen3:30b-a3b` | 40K / `q8_0` / 1024 | L4 中文写作首选 |
-| `a100-all` | `re` + `code` + `writing` | `A100` (38G) | ollama | `qwen3:32b` | 96K / `q8_0` / 2048 | A100 40G/80G 常规三合一 |
-| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` (38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / `q8_0` / 2048 | 去审查 Gemma 4 31B（Q4 轻量高速版 17.4 GiB） |
-| `a100-gemma4-unc-q8` | `re` + `code` + `writing` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / **`f16`** / 2048 | **80G 去审查 Gemma 4 31B（Q8_0 近无损 30.4 GiB + 无损 f16 KV）** |
-| `a100-80g-coder-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_L` | 256K / `q8_0` / 2048 | **80G 去审查编程+逆向旗舰**：80B-A3B `Q4_K_L`（45.4 GiB，Q8_0 词表/输出头） |
-| `a100-80g-devstral-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-GGUF:Q8_0` | 256K / **`f16`** / 2048 | **80G 非千问去审查工程**：Mistral Devstral 24B `Q8_0`（23.3 GiB + 无损 f16 KV） |
-| `a100-80g-kimi-dev-72b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / `q8_0` / 2048 | **80G 72B 去审查代码/逆向专精**：Kimi-Dev 72B（44.2 GiB） |
-| `a100-80g-deepseek-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q5_K_S` | 128K / `q8_0` / 2048 | **80G 70B 非千问深度逆向**：DeepSeek-R1 Llama 70B **`Q5_K_S`**（45.3 GiB，官方 temp=0.6/top_p=0.95） |
-| `a100-80g-llama-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q5_K_S` | 128K / `q8_0` / 2048 | **80G 70B 非千问 Tool Calling**：Llama 3.3 70B **`Q5_K_S`**（45.3 GiB） |
-| `a100-80g-gpt-oss-unc` | `re` | `A100 80G` (74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / **`f16`** / 4096 (ub=2048) | **80G 120B 去审查逆向天花板**：OpenAI 原生 **`MXFP4_MOE`**（59.0 GiB 零二次量化损失 + Ampere 特化编译） |
-| `g4-re` | `re` | `G4` (88G) | ollama | `gpt-oss:120b` | 128K / **`f16`** / 2048 | G4 96GB OpenAI 原版 GPT-OSS 120B |
-| `g4-gpt-oss-unc` | `re` | `G4` (88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / **`f16`** / 4096 (ub=2048) | G4 96GB 去审查 GPT-OSS 120B 原生 **`MXFP4_MOE`**（Blackwell 硬件加速） |
-| `g4-code` | `code` | `G4` (88G) | ollama | `qwen3-coder-next` | 256K / `q8_0` / 2048 | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B |
-| `g4-writing` | `writing` | `G4` (88G) | ollama | `qwen3:32b-q8_0` | 128K / **`f16`** / 2048 | G4 96GB 近无损 Q8_0 Dense 32B（无损 f16 KV） |
+| `l4-re-code` | `re` + `code` | `L4` (20G) | ollama | `qwen3-coder:30b` | 48K / auto / `q8_0` / 1024 | L4 逆向 + Code 首选 |
+| `l4-writing` | `writing` | `L4` (20G) | ollama | `qwen3:30b-a3b` | 40K / auto / `q8_0` / 1024 | L4 中文写作首选 |
+| `a100-all` | `re` + `code` + `writing` | `A100` (38G) | ollama | `qwen3:32b` | 96K / auto / `q8_0` / 2048 | A100 40G/80G 常规三合一 |
+| `a100-gemma4-unc` | `re` + `code` + `writing` | `A100` (38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / auto / `q8_0` / 2048 | 去审查 Gemma 4 31B（Q4 17.4 GiB，80G 自动 4 并发） |
+| `a100-gemma4-unc-q8` | `re` + `code` + `writing` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / auto / `q8_0` / 2048 | **80G 去审查 Gemma 4 31B（Q8_0 30.4 GiB，自动 4 并发）** |
+| `a100-80g-coder-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_L` | 256K / auto / `q8_0` / 2048 | **🥇 80G 极速编程+逆向旗舰**：80B-A3B `Q4_K_L`（自动 4 并发 + 120–200+ tok/s） |
+| `a100-80g-devstral-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-GGUF:Q8_0` | 256K / 2 / `q8_0` / 2048 | **🥈 80G 非千问直出工程**：Mistral Devstral 24B `Q8_0`（256K × 2 并发） |
+| `a100-80g-kimi-dev-72b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / auto / `q8_0` / 2048 | **80G 72B 去审查代码/逆向专精**：Kimi-Dev 72B（44.2 GiB） |
+| `a100-80g-deepseek-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q5_K_S` | 128K / auto / `q8_0` / 2048 | **80G 70B 非千问深度逆向**：DeepSeek-R1 Llama 70B **`Q5_K_S`**（官方 temp=0.6/top_p=0.95） |
+| `a100-80g-llama-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q5_K_S` | 128K / auto / `q8_0` / 2048 | **80G 70B 非千问直出主力**：Llama 3.3 70B **`Q5_K_S`**（45.3 GiB） |
+| `a100-80g-gpt-oss-unc` | `re` | `A100 80G` (74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) / **`f16`** / 4096 | **80G 120B 逆向天花板**：OpenAI 原生 **`MXFP4_MOE`** + 无损 `f16` 4 槽共享池 |
+| `g4-re` | `re` | `G4` (88G) | ollama | `gpt-oss:120b` | 128K / auto / **`f16`** / 2048 | G4 96GB OpenAI 原版 GPT-OSS 120B |
+| `g4-gpt-oss-unc` | `re` | `G4` (88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) / **`f16`** / 4096 | G4 96GB 去审查 GPT-OSS 120B 原生 **`MXFP4_MOE`** |
+| `g4-code` | `code` | `G4` (88G) | ollama | `qwen3-coder-next` | 256K / auto / `q8_0` / 2048 | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B，自动 4 并发 |
+| `g4-writing` | `writing` | `G4` (88G) | ollama | `qwen3:32b-q8_0` | 128K / auto / `q8_0` / 2048 | G4 96GB 近无损 Q8_0 Dense 32B，自动多并发 |
 
 > 仍支持通过 `--engine vllm|llamacpp --model ...` 临时覆盖或自定义模型。
 

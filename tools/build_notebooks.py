@@ -964,38 +964,38 @@ print(open('/content/toybox.log', encoding='utf-8', errors='ignore').read()[-200
 # ------------------------------------------------------------------ Colab_LLM_API.ipynb
 HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 · 满血性能版）
 
-在 Google Colab（`L4` / `A100 40G & 80G` / `G4 96G`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），全系默认 **1 并发 + 吃满显存最大上下文 + 无上限单轮输出（`num_predict=-1`）+ 自动显存预热**。
+在 Google Colab（`L4` / `A100 40G & 80G` / `G4 96G`）上一键部署 **OpenAI 兼容 LLM API**（`/v1/models`、`/v1/chat/completions` 流式 SSE + Tool Calling），全系默认 **不人为限死并发（自动按显存解锁多并发 / llama.cpp 4 槽共享池）+ 高吞吐 `num_batch` Prefill + 无上限单轮输出（`num_predict=-1`）+ 自动显存预热 + 无损不冲 KV 缓存的 GPU 保活**。
 
 > 先在菜单 **「代码执行程序 → 更改运行时类型」** 选择对应 GPU（`L4` / `A100` / `G4`），再由上往下执行 ① → ② → ③。如需 **A100 80G 同机同时部署 LLM + MiniMax-H3 Ultra 视频/生图**，请改开同仓库的 **`Colab_A100_80G_LLM_H3_Ultra.ipynb`**。
 
-### 满血预设清单（全系 1 并发 + Q8_0 KV Cache + FlashAttention）
+### 满血预设清单（不限死并发 · 高吞吐 `num_batch` · FlashAttention）
 
-| 预设名 | 适用场景 | 卡型（显存要求） | 引擎 | 模型 | 上下文 / 并发 | 说明 |
+| 预设名 | 适用场景 | 卡型（显存要求） | 引擎 | 模型（HF 实时校验最佳量化） | 上下文 / 并发 | 说明 |
 |---|---|---|---|---|---|---|
-| `l4-re-code` | 逆向 + Code | `L4` (≥20G) | ollama | `qwen3-coder:30b` | 48K / 1 | L4 30B-A3B MoE，强 MCP / IDE Tool Calling |
-| `l4-writing` | 写作 / 漫剧 | `L4` (≥20G) | ollama | `qwen3:30b-a3b` | 40K / 1 | L4 中文写作首选，原生 40K |
-| `a100-all` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `qwen3:32b` | 96K / 1 | A100 40G/80G 常规三合一 |
-| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / 1 | **去审查 Gemma 4 31B（Q4 轻量版 ~18.7 GB）**，40G/80G 通用 |
-| `a100-gemma4-unc-q8` | 逆向 + Code + 写作 | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / 1 | **去审查 Gemma 4 31B（Q8_0 近无损版 ~32.7 GB）**，80G 满血 |
-| `a100-80g-coder-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_M` | 256K / 1 | **80G 去审查编程+逆向旗舰**：80B-A3B 仓库级 Agent (~48.6 GB) |
-| `a100-80g-devstral-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-i1-GGUF:Q8_0` | 256K / 1 | **80G 非千问去审查工程主力**：Mistral Devstral Q8_0 近无损 (~25.2 GB) |
-| `a100-80g-kimi-dev-72b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 72B 去审查代码/逆向专精**：Moonshot Kimi-Dev 72B (~47.5 GB) |
-| `a100-80g-deepseek-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问深度逆向推理**：DeepSeek-R1 Llama 70B (~42.5 GB) |
-| `a100-80g-llama-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q4_K_M` | 128K / 1 | **80G 70B 非千问稳定 Tool Calling**：Meta Llama 3.3 70B (~42.5 GB) |
-| `a100-80g-gpt-oss-unc` | 逆向分析 | `A100 80G` (≥74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:IQ4_XS` | 128K / 1 | **80G 120B 去审查逆向天花板**：OpenAI GPT-OSS 120B IQ4_XS (~67.1 GB) |
-| `g4-re` | 逆向分析 | `G4` (≥88G) | ollama | `gpt-oss:120b` | 128K / 1 | G4 96GB OpenAI 原版 GPT-OSS 120B |
-| `g4-gpt-oss-unc` | 逆向分析 | `G4` (≥88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:Q4_K_M` | 128K / 1 | G4 96GB 去审查 GPT-OSS 120B Q4_K_M (~88 GB) |
-| `g4-code` | Code 开发 | `G4` (≥88G) | ollama | `qwen3-coder-next` | 256K / 1 | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B |
-| `g4-writing` | 写作 / 漫剧 | `G4` (≥88G) | ollama | `qwen3:32b-q8_0` | 128K / 1 | G4 96GB 近无损 Q8_0 Dense 32B |
+| `l4-re-code` | 逆向 + Code | `L4` (≥20G) | ollama | `qwen3-coder:30b` | 48K / auto | L4 30B-A3B MoE，强 MCP / IDE Tool Calling |
+| `l4-writing` | 写作 / 漫剧 | `L4` (≥20G) | ollama | `qwen3:30b-a3b` | 40K / auto | L4 中文写作首选，原生 40K |
+| `a100-all` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `qwen3:32b` | 96K / auto | A100 40G/80G 常规三合一 |
+| `a100-gemma4-unc` | 逆向 + Code + 写作 | `A100` (≥38G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q4_K_M` | 256K / auto | **去审查 Gemma 4 31B（Q4 17.4 GiB）**，80G 自动 4 并发 |
+| `a100-gemma4-unc-q8` | 逆向 + Code + 写作 | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/gemma-4-31B-it-abliterated-GGUF:Q8_0` | 256K / auto | **去审查 Gemma 4 31B（Q8_0 30.4 GiB）**，80G 自动 4 并发 |
+| `a100-80g-coder-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_Qwen3-Coder-Next-abliterated-GGUF:Q4_K_L` | 256K / auto | **🥇 80G 极速编程+逆向旗舰**：80B-A3B `Q4_K_L`，自动 4 并发 + 120–200+ tok/s |
+| `a100-80g-devstral-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Devstral-Small-2-24B-Instruct-abliterated-GGUF:Q8_0` | 256K / 2 | **🥈 80G 非千问直出工程**：Mistral Devstral 24B `Q8_0`，256K × 2 并发 |
+| `a100-80g-kimi-dev-72b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / auto | **80G 72B 代码/逆向专精**：Moonshot Kimi-Dev 72B（44.2 GiB） |
+| `a100-80g-deepseek-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q5_K_S` | 128K / auto | **80G 70B 深度推理**：DeepSeek-R1 Llama 70B **`Q5_K_S`**（45.3 GiB，官方 temp=0.6） |
+| `a100-80g-llama-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q5_K_S` | 128K / auto | **80G 70B 非思考直出主力**：Meta Llama 3.3 70B **`Q5_K_S`**（45.3 GiB） |
+| `a100-80g-gpt-oss-unc` | 逆向分析 | `A100 80G` (≥74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) | **80G 120B 逆向天花板**：OpenAI 原生 **`MXFP4_MOE`** + 无损 `f16` 4 槽共享池 |
+| `g4-re` | 逆向分析 | `G4` (≥88G) | ollama | `gpt-oss:120b` | 128K / auto | G4 96GB OpenAI 原版 GPT-OSS 120B |
+| `g4-gpt-oss-unc` | 逆向分析 | `G4` (≥88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) | G4 96GB 去审查 GPT-OSS 120B 原生 **`MXFP4_MOE`** |
+| `g4-code` | Code 开发 | `G4` (≥88G) | ollama | `qwen3-coder-next` | 256K / auto | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B，自动 4 并发 |
+| `g4-writing` | 写作 / 漫剧 | `G4` (≥88G) | ollama | `qwen3:32b-q8_0` | 128K / auto | G4 96GB 近无损 Q8_0 Dense 32B，自动多并发 |
 
 ### 执行步骤
 
 | 步骤 | 做什么 |
 |---|---|
 | ① 选预设＋强制验卡 | 先检测真实 GPU / 显存 / Compute Capability（拦截 `T4` 降级与卡型不符，不通过直接停下不装任何东西），读取密鑰并生成配置 |
-| ② 部署引擎＋内置 API＋隧道 | 安装启动引擎（默认 Ollama + FlashAttention + Q8_0 KV Cache + 流式鉴权反代；可切 vLLM / llama.cpp），拉取模型并暴露 `https://.../v1` |
+| ② 部署引擎＋内置 API＋隧道 | 安装启动引擎（Ollama 自动并发 + FlashAttention + `num_batch=2048` + 流式鉴权反代；`llama.cpp` 架构特化编译 + 4 槽共享 KV 池），拉取模型并暴露 `https://.../v1` |
 | ③ 内置 API 自检 | 自动验证无 Key 返回 `401`、带 Key 拉取 `/v1/models` 并实测流式对话与首字延迟 |
-| ④ 定时监控＋GPU 保活（选用） | 每 60 秒原地刷新 GPU、引擎/隧道进程与日志，并自动发送 1 条极短推理消息保持 GPU 活跃与权重常驻显存（GPU 繁忙时自动跳过不抢占队列） |
+| ④ 定时监控＋无损 GPU 保活（选用） | 每 60 秒原地刷新状态，采用 **Ollama 空载续期 ＋ 子进程 CUDA 脉冲（0 MB 残留显存、绝不冲毁 KV 缓存）** |
 | ⑤ 诊断日志 / 停止服务 | 查看完整日志或一键停止后台引擎与隧道 |
 
 **Colab 密鑰建议（左侧栏 🔑）**：
@@ -1056,7 +1056,7 @@ alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
-num_parallel = int(OVERRIDE_NUM_PARALLEL) if int(OVERRIDE_NUM_PARALLEL) > 0 else int(cfg.get('num_parallel', 1))
+num_parallel = int(OVERRIDE_NUM_PARALLEL) if int(OVERRIDE_NUM_PARALLEL) > 0 else int(cfg.get('num_parallel', 0))
 num_batch = cfg.get('num_batch')
 ubatch_size = cfg.get('ubatch_size')
 kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
@@ -1073,7 +1073,8 @@ print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios
 print(f"  目标卡型    : {cfg['gpu']} — {tier_info['label']} (参考 {tier_info['cu_per_hour']} CU/hr)")
 print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
 batch_info = f"batch={num_batch}" + (f"/ub={ubatch_size}" if ubatch_size else "")
-print(f"  上下文/性能 : ctx={num_ctx} | 并发={num_parallel} | {batch_info} | KV={kv_cache_type}")
+par_str = str(num_parallel) if num_parallel > 0 else ('4(共享池)' if engine == 'llamacpp' else 'auto(不限制)')
+print(f"  上下文/性能 : ctx={num_ctx} | 并发={par_str} | {batch_info} | KV={kv_cache_type}")
 print(f"  采样参数    : temp={temperature} | top_p={top_p} | repeat_penalty={repeat_penalty}")
 print(f"  最低资源    : 显存 >= {cfg['min_vram_gb']:.0f} GiB | 建议磁盘 >= {cfg['min_disk_gb']:.0f} GiB")
 print(f"  定位说明    : {cfg['description']}")
@@ -1192,7 +1193,9 @@ cfg['cf_tunnel_token'] = cf_token
 cfg['ready_timeout'] = max(120, int(READY_TIMEOUT))
 CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
 
-print(f"🚀 开始部署：{cfg['engine']} | {cfg['model']} (ctx={cfg['ctx']}, parallel={cfg.get('num_parallel', 2)}) ...", flush=True)
+_par_val = int(cfg.get('num_parallel') or 0)
+_par_disp = str(_par_val) if _par_val > 0 else ('4-unified' if cfg['engine'] == 'llamacpp' else 'auto')
+print(f"🚀 开始部署：{cfg['engine']} | {cfg['model']} (ctx={cfg['ctx']}, parallel={_par_disp}) ...", flush=True)
 kick = subprocess.run(
     [sys.executable, str(WORK_DIR / 'remote_deploy.py'), '--config', str(CFG_PATH), '--background'],
     text=True,
@@ -2604,7 +2607,7 @@ HEAD_DUAL_80G = md("""# A100 80G / G4 96G 满血二合一工作站｜去审查�
    - **内置 GPU 利用率排队守卫（默认开启）**：提交视频/生图任务（`/prompt`、`/v1/images/*`）前自动检测 `nvidia-smi` 利用率；高于阈值（默认 `25%`，即 LLM 正在推理）就自动排队等待；空闲后自动向 Ollama 发 `keep_alive=0` 释放 LLM 显存，把完整 **80 GiB** 交给 H3 Ultra BF16！
 2. **满血去审查逆向 / Code LLM API（端口 `11435` → 本机固定反代 `8191`）**
    - 下拉直接提供 **Gemma 4 31B（Q4 轻量 & Q8_0 近无损双选）**、**Kimi-Dev 72B**、**DeepSeek-R1 Llama 70B**、**Llama 3.3 70B**、**Qwen3-Coder-Next 80B**、**Devstral 24B Q8_0**、**GPT-OSS 120B** 等全部 80G+ 去审查旗舰。
-   - 全系 **1 并发 + 128K~256K 原生满血上下文 + 无上限单轮输出（`num_predict=-1`）+ 反向 ComfyUI `/free` 显存接力**（在 H3 跑完后，下一次 OpenCode 提问前会自动等 H3 队列清空并释放 ComfyUI 缓存显存，确保 LLM 100% 满速驻留显存！）。
+   - 全系 **不人为限死并发（自动按显存解锁多并发 / llama.cpp 4 槽共享池）+ 128K~256K 原生满血上下文 + 无上限单轮输出（`num_predict=-1`）+ 反向 ComfyUI `/free` 显存接力**（在 H3 跑完后，下一次 OpenCode 提问前会自动等 H3 队列清空并释放 ComfyUI 缓存显存，确保 LLM 100% 满速驻留显存！）。
 
 | 步骤 | 做什么 | 说明 |
 |---|---|---|
@@ -2678,6 +2681,7 @@ alias = cfg.get('alias') or preset_key
 if OVERRIDE_MODEL.strip() and engine != 'ollama':
     alias = OVERRIDE_MODEL.strip()
 num_ctx = int(OVERRIDE_CTX) if int(OVERRIDE_CTX) > 0 else int(cfg['num_ctx'])
+num_parallel = int(cfg.get('num_parallel', 0))
 num_batch = cfg.get('num_batch')
 ubatch_size = cfg.get('ubatch_size')
 kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
@@ -2689,7 +2693,8 @@ print('=== 📋 当前所选 80G 满血 LLM 预设 ===')
 print(f"  预设名      : {preset_key} (适用场景：{'+'.join(cfg['scenarios'])})")
 print(f"  引擎 / 模型 : {engine} / {model} (对外模型名：{alias})")
 batch_info = f"batch={num_batch}" + (f"/ub={ubatch_size}" if ubatch_size else "")
-print(f"  上下文/性能 : ctx={num_ctx} | 并发=1 | {batch_info} | KV={kv_cache_type} | 保活={OLLAMA_KEEP_ALIVE}")
+par_str = str(num_parallel) if num_parallel > 0 else ('4(共享池)' if engine == 'llamacpp' else 'auto(不限制)')
+print(f"  上下文/性能 : ctx={num_ctx} | 并发={par_str} | {batch_info} | KV={kv_cache_type} | 保活={OLLAMA_KEEP_ALIVE}")
 print(f"  采样参数    : temp={temperature} | top_p={top_p} | repeat_penalty={repeat_penalty}")
 print(f"  定位说明    : {cfg['description']}")
 if engine == 'llamacpp':
@@ -2740,7 +2745,7 @@ LLM_DEPLOY_CFG = {
     'model': model,
     'alias': alias,
     'ctx': num_ctx,
-    'num_parallel': 1,
+    'num_parallel': num_parallel,
     'num_batch': num_batch,
     'ubatch_size': ubatch_size,
     'kv_cache_type': kv_cache_type,
@@ -2837,7 +2842,7 @@ LLM_LOCAL_PORT = int(_state.get('local_port') or 11435)
 print('\\n' + '=' * 74)
 print('🎉 A100 80G 二合一工作站 — LLM OpenAI API 已就绪！')
 print(f'  OpenAI Base URL : {LLM_OPENAI_BASE}')
-print(f'  Model Name      : {LLM_SERVED_MODEL} (上下文 {num_ctx} | 单并发 | num_predict=-1)')
+print(f'  Model Name      : {LLM_SERVED_MODEL} (上下文 {num_ctx} | 并发={par_str} | num_predict=-1)')
 print(f'  API Key         : {LLM_EFFECTIVE_KEY}')
 print(f'  双向显存接力    : {"✅ 已开启 (LLM ↔ ComfyUI :8188)" if ENABLE_COMFY_HANDOFF else "未开启"}')
 if LLM_PUBLIC_URL.startswith('https://'):
