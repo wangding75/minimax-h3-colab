@@ -945,21 +945,21 @@ def _fast_download_llamacpp_gguf(
     state: DeployState,
     env: dict[str, str],
     drive_root: Path | None,
-) -> str | None:
-    """Fast-download matching GGUF file(s) via huggingface_hub + hf_xet (5-10x faster than libcurl -hf).
+) -> tuple[str | None, str | None]:
+    """Fast-download matching GGUF shards (+ optional DeepSeek Engram shard symlink & mmproj) via `hf_xet`.
 
-    Returns local path to the GGUF (or shard 00001) on success, or None to fall back to `llama-server -hf`.
+    Returns `(local_gguf_path, local_mmproj_path)` on success, or `(None, None)` to fall back to `-hf`.
     """
     if ":" not in hf_model:
-        return None
+        return None, None
     repo_id, quant = hf_model.rsplit(":", 1)
     repo_id = repo_id.strip()
     quant = quant.strip()
     if not repo_id or not quant:
-        return None
+        return None, None
     try:
         os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
-        os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
+        os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = str(2 * 1024**3)
         _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_xet"], state, env=env, timeout=180)
         from huggingface_hub import HfApi, hf_hub_download  # type: ignore
 
@@ -972,24 +972,52 @@ def _fast_download_llamacpp_gguf(
             # Handle sharded directory / filename patterns like Q5_K_M/model-00001-of-00002.gguf
             exact = [f for f in files if f"/{q_low}/" in f.lower() or f"-{q_low}-" in f.lower() or f".{q_low}-" in f.lower()]
         if not exact:
-            return None
+            return None, None
         exact.sort()
-        dest_dir = (drive_root / "llama_cpp_models" / repo_id.replace("/", "__")) if drive_root is not None else (Path("/content/gguf_models") / repo_id.replace("/", "__"))
+        engram_files = [f for f in files if "engram" in f.lower() and f not in exact]
+        mmproj_files = sorted(f for f in files if "mmproj" in Path(f).name.lower())
+        dl_list = list(exact) + engram_files[:1] + mmproj_files[:1]
+
+        if drive_root is not None:
+            dest_root = drive_root / "llama_cpp_models"
+        else:
+            dest_root = Path("/content/gguf_models")
+            scratch = Path("/mnt/local-scratch")
+            try:
+                if scratch.is_dir() and os.access(scratch, os.W_OK):
+                    if shutil.disk_usage(scratch).free > shutil.disk_usage("/content").free:
+                        dest_root = scratch / "gguf_models"
+            except OSError:
+                pass
+        dest_dir = dest_root / repo_id.replace("/", "__")
         dest_dir.mkdir(parents=True, exist_ok=True)
         state.save(stage="downloading_gguf")
-        state.log(f"使用 hf_xet 高速下载 {repo_id} ({quant}, 共 {len(exact)} 个文件) -> {dest_dir} ...")
+        state.log(f"使用 hf_xet 高速下载 {repo_id} ({quant}, 共 {len(dl_list)} 个文件) -> {dest_dir} ...")
         t0 = time.monotonic()
         local_paths: list[str] = []
-        for fn in exact:
+        for fn in dl_list:
             lp = hf_hub_download(repo_id=repo_id, filename=fn, local_dir=str(dest_dir), token=token)
             local_paths.append(lp)
         dt = max(0.1, time.monotonic() - t0)
         tot_gib = sum(os.path.getsize(p) for p in local_paths) / (1024**3)
         state.log(f"✅ hf_xet 下载完成：{tot_gib:.2f} GiB，耗时 {dt:.1f}s ({tot_gib * 1024 / dt:.0f} MiB/s)")
-        return local_paths[0]
+
+        shard1 = local_paths[0]
+        if engram_files:
+            m_sh = re.search(r"^(.*-)(\d{5})(-of-(\d{5})\.gguf)$", Path(shard1).name)
+            if m_sh:
+                prefix, _, suffix, total_str = m_sh.groups()
+                last_shard = Path(shard1).parent / f"{prefix}{total_str}{suffix}"
+                engram_local = Path(dest_dir) / engram_files[0]
+                if not last_shard.exists() and engram_local.is_file():
+                    os.symlink(os.path.relpath(engram_local, last_shard.parent), last_shard)
+                    state.log(f"已创建 Engram 分片软链：{last_shard.name} -> {engram_local.name}")
+
+        mmproj_local = str(Path(dest_dir) / mmproj_files[0]) if mmproj_files else None
+        return shard1, mmproj_local
     except Exception as exc:
         state.log(f"⚠️ hf_xet 预下载未命中（回退 llama-server -hf 原生下载）：{exc}")
-        return None
+        return None, None
 
 
 def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
@@ -1079,7 +1107,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     raw_par = int(getattr(args, "num_parallel", 0) or 0)
     num_par = raw_par if raw_par > 0 else 4
     kv_type = str(getattr(args, "kv_cache_type", "") or "q8_0").strip().lower() or "q8_0"
-    if kv_type not in ("f16", "q8_0", "q4_0"):
+    if kv_type not in ("auto", "f16", "q8_0", "q4_0"):
         kv_type = "q8_0"
     num_batch = max(512, int(getattr(args, "num_batch", 0) or 4096))
     ubatch = max(512, min(num_batch, int(getattr(args, "ubatch_size", 0) or 2048)))
@@ -1092,8 +1120,10 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         total_ctx = slot_ctx * pool_mult
     else:
         total_ctx = slot_ctx
-    local_gguf = _fast_download_llamacpp_gguf(hf_model, state, env, drive_root)
+    local_gguf, local_mmproj = _fast_download_llamacpp_gguf(hf_model, state, env, drive_root)
     model_flags = ["-m", local_gguf] if local_gguf else ["-hf", hf_model]
+    if local_mmproj:
+        model_flags.extend(["--mmproj", local_mmproj])
     cmd = [
         bin_path,
         *model_flags,
@@ -1118,14 +1148,12 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         str(ubatch),
         "-fa",
         "on",
-        "--cache-type-k",
-        kv_type,
-        "--cache-type-v",
-        kv_type,
         "--temp",
         str(float(args.temperature)),
         "--jinja",
     ]
+    if kv_type != "auto":
+        cmd.extend(["--cache-type-k", kv_type, "--cache-type-v", kv_type])
     if getattr(args, "top_p", None) is not None:
         cmd.extend(["--top-p", str(float(args.top_p))])
     if getattr(args, "top_k", None) is not None:

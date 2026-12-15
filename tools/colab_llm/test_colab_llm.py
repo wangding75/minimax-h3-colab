@@ -108,7 +108,7 @@ class GpuGuardTests(unittest.TestCase):
 class PresetAndSpecTests(unittest.TestCase):
     def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
         self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
-        self.assertEqual(len(presets.PRESETS), 16)
+        self.assertEqual(len(presets.PRESETS), 18)
 
         seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
@@ -123,7 +123,7 @@ class PresetAndSpecTests(unittest.TestCase):
                 self.assertGreaterEqual(int(cfg["num_parallel"]), 0)
                 self.assertNotEqual(int(cfg["num_parallel"]), 1, f"{name} should not hardcode num_parallel=1")
                 self.assertGreaterEqual(int(cfg["num_batch"]), 1024)
-                self.assertIn(cfg["kv_cache_type"], ("f16", "q8_0", "q4_0"))
+                self.assertIn(cfg["kv_cache_type"], ("auto", "f16", "q8_0", "q4_0"))
                 self.assertGreater(float(cfg["top_p"]), 0.0)
                 self.assertLessEqual(float(cfg["top_p"]), 1.0)
                 self.assertGreaterEqual(float(cfg["min_vram_gb"]), 20.0)
@@ -165,6 +165,9 @@ class PresetAndSpecTests(unittest.TestCase):
         self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["num_ctx"], 262144)
         self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["num_parallel"], 2)
         self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["top_k"], 20)
+        self.assertEqual(presets.get_preset("a100-80g-ds41-coder-unc")["engine"], "llamacpp")
+        self.assertEqual(presets.get_preset("a100-80g-ds41-coder-unc")["kv_cache_type"], "auto")
+        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["num_parallel"], 4)
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()

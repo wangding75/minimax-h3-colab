@@ -25,7 +25,7 @@
 | `colab_llm.py` | 本机总控 CLI（封装 `google-colab-cli 0.7.4` 全生命周期） |
 | `test_colab_llm.py` | 单元测试（验卡规则、T4 降级止损、Ollama 流式鉴权反代、预设去重与全覆盖校验） |
 
-## 16 套满血预设（取消人为单并发限制 · 自动多并发 / 共享 KV 池 · 高吞吐 `num_batch`）
+## 18 套满血预设（取消人为单并发限制 · 自动多并发 / 共享 KV 池 · 高吞吐 `num_batch`）
 
 | 预设名 | 适用场景 | 卡型（显存） | 引擎 | 模型（均经 HF 实测校验） | 上下文 / 并发 / KV / Batch | 说明 |
 |---|---|---|---|---|---|---|
@@ -39,7 +39,9 @@
 | `a100-80g-kimi-dev-72b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/mradermacher/Kimi-Dev-72B-abliterated-GGUF:Q4_K_M` | 128K / auto / `q8_0` / 2048 | **80G 72B 去审查代码/逆向专精**：Kimi-Dev 72B（44.2 GiB） |
 | `a100-80g-deepseek-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q5_K_S` | 128K / auto / `q8_0` / 2048 | **80G 70B 非千问深度逆向**：DeepSeek-R1 Llama 70B **`Q5_K_S`**（官方 temp=0.6/top_p=0.95） |
 | `a100-80g-llama-70b-unc` | `re` + `code` | `A100 80G` (74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q5_K_S` | 128K / auto / `q8_0` / 2048 | **80G 70B 非千问直出主力**：Llama 3.3 70B **`Q5_K_S`**（45.3 GiB） |
+| `a100-80g-ds41-coder-unc` | `re` + `code` | `A100 80G` (74G) | llamacpp | `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF:IQ2_XXS` | 128K / 2 (共享池) / `auto` / 4096 | **🏆 80G 2026 逆向/Code 零损去审查旗舰**：763B 定向剪枝 192 专家（67.2G 全进显存 + 103G Engram 内存查表 + 视觉 `mmproj`） |
 | `a100-80g-gpt-oss-unc` | `re` | `A100 80G` (74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) / **`f16`** / 4096 | **80G 120B 逆向天花板**：OpenAI 原生 **`MXFP4_MOE`** + 无损 `f16` 4 槽共享池 |
+| `g4-ds41-coder-unc` | `re` + `code` | `G4` (88G) | llamacpp | `Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF:IQ2_XXS` | 128K / 4 (共享池) / `auto` / 4096 | **🏆 G4 96GB 2026 逆向/Code 零损去审查旗舰**：67.2G 主干全进显存 + 103G Engram 内存查表 + 视觉，4×128K=512K 池 |
 | `g4-qwen35-122b-unc` | `re` + `code` + `writing` | `G4` (88G) | llamacpp | `mradermacher/Qwen3.5-122B-A10B-abliterated-i1-GGUF:i1-Q5_K_S` | 256K / 2 (共享池) / `q8_0` / 4096 | **🏆 G4 96GB 2026 智商天花板**：122B-A10B imatrix `i1-Q5_K_S`（78.4 GiB / 10B 激活），2×256K + 官方思考采样 |
 | `g4-re` | `re` | `G4` (88G) | ollama | `gpt-oss:120b` | 128K / auto / **`f16`** / 2048 | G4 96GB OpenAI 原版 GPT-OSS 120B |
 | `g4-gpt-oss-unc` | `re` | `G4` (88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) / **`f16`** / 4096 | G4 96GB 去审查 GPT-OSS 120B 原生 **`MXFP4_MOE`** |
