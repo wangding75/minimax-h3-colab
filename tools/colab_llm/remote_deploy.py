@@ -1027,6 +1027,15 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         kv_type = "q8_0"
     num_batch = max(512, int(getattr(args, "num_batch", 0) or 4096))
     ubatch = max(512, min(num_batch, int(getattr(args, "ubatch_size", 0) or 2048)))
+    slot_ctx = int(args.ctx)
+    # In --kv-unified mode, `-c` is the SHARED global KV pool across all `-np` slots.
+    # Size the global pool so concurrent multi-request OpenCode sessions (e.g. 2x 66K)
+    # never collide with "Context size has been exceeded".
+    if num_par > 1:
+        pool_mult = num_par if (float(args.min_vram_gb or 0) >= 88.0 or kv_type != "f16") else min(num_par, 2)
+        total_ctx = slot_ctx * pool_mult
+    else:
+        total_ctx = slot_ctx
     cmd = [
         bin_path,
         "-hf",
@@ -1038,12 +1047,14 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         "-ngl",
         "999",
         "-c",
-        str(int(args.ctx)),
+        str(total_ctx),
         "-n",
         "-1",
         "-np",
         str(num_par),
         "--kv-unified",
+        "--kv-unified-per-slot",
+        str(slot_ctx),
         "-b",
         str(num_batch),
         "-ub",
@@ -1069,7 +1080,7 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
 
     state.save(stage="starting_llamacpp")
     state.log(
-        f"启动 llama-server：-hf {hf_model} (ctx={args.ctx}, parallel={num_par} unified-KV, "
+        f"启动 llama-server：-hf {hf_model} (pool_ctx={total_ctx}, per_slot={slot_ctx}, parallel={num_par} unified-KV, "
         f"b={num_batch}, ub={ubatch}, flash-attn=on, KV={kv_type})..."
     )
     eng_fh = state.engine_log.open("a", encoding="utf-8")
