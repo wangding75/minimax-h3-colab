@@ -987,8 +987,8 @@ HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 ·
 - `CF_TUNNEL_TOKEN`（选用）：Cloudflare Named Tunnel Token（固定域名用）；留空自动开临时 `trycloudflare.com`
 
 **本机固定地址接入（可选，免每次改客户端 Base URL）**：
-1. 本机启动独立端口反代（避开 ComfyUI 默认的 8189）：`python tools/local_proxy.py serve --port 8190 --config tools/.local_proxy_llm.json --api-key "<API_KEY>"`
-2. Cline / Roo Code / Aider / OpenCode / DramaClaw / IDA MCP 永久填 `http://127.0.0.1:8190/v1`（Docker 内填 `http://host.docker.internal:8190/v1`）；
+1. 本机启动独立端口反代（避开 ComfyUI 的 8189 与其他媒体桥接端口）：`python tools/local_proxy.py serve --port 8191 --config tools/.local_proxy_llm.json --api-key "<API_KEY>"`
+2. Cline / Roo Code / Aider / OpenCode / DramaClaw / IDA MCP 永久填 `http://127.0.0.1:8191/v1`（Docker 内填 `http://host.docker.internal:8191/v1`）；
 3. 每次 Colab 重启跑完 ② 后，复制打印的热切换命令执行即可。""")
 
 C1_LLM = code(
@@ -1142,8 +1142,8 @@ C2_LLM = code("""#@title ② 一键部署 LLM 引擎＋内置 OpenAI 鉴权 API�
 CF_TUNNEL_TOKEN = ""  #@param {type:"string"}
 #@markdown 若使用 Named Tunnel，可填你的固定域名（如 `https://llm.example.com`）便于打印客户端配置。
 FIXED_PUBLIC_URL = ""  #@param {type:"string"}
-#@markdown 本机固定反代端口号（仅用于打印热切换命令；默认 `8190` 避开 ComfyUI 的 `8189`）。
-LOCAL_PROXY_PORT = 8190  #@param {type:"integer"}
+#@markdown 本机固定反代端口号（仅用于打印热切换命令；默认 `8191` 避开 ComfyUI 的 `8189` 与媒体桥接 `8190`）。
+LOCAL_PROXY_PORT = 8191  #@param {type:"integer"}
 #@markdown 引擎启动超时（秒；vLLM / llama.cpp 首次下载大模型可调大）。
 READY_TIMEOUT = 900  #@param {type:"integer"}
 

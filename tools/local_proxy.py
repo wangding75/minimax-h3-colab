@@ -707,6 +707,7 @@ def main() -> None:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="Start the local reverse proxy server")
+    p_serve.add_argument("--config", default=argparse.SUPPRESS, help="Path to local proxy config JSON")
     p_serve.add_argument("--host", default=DEFAULT_HOST)
     p_serve.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_serve.add_argument("--upstream", default=None, help="Initial Colab URL")
@@ -721,6 +722,7 @@ def main() -> None:
 
     p_set = sub.add_parser("set", help="Hot-switch upstream Colab URL (and optional API key)")
     p_set.add_argument("upstream_url", help="New https://xxxx.trycloudflare.com or custom domain URL")
+    p_set.add_argument("--config", default=argparse.SUPPRESS, help="Path to local proxy config JSON")
     p_set.add_argument("--api-key", default=None, help="Update H3_API_KEY")
     p_set.add_argument("--http-proxy", default=None, help="Update outbound HTTP proxy")
     p_set.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -728,6 +730,7 @@ def main() -> None:
     p_set.set_defaults(func=cmd_set)
 
     p_st = sub.add_parser("status", help="Inspect running proxy config and upstream health")
+    p_st.add_argument("--config", default=argparse.SUPPRESS, help="Path to local proxy config JSON")
     p_st.add_argument("--port", type=int, default=DEFAULT_PORT)
     p_st.set_defaults(func=cmd_status)
 
