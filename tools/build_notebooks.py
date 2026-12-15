@@ -978,7 +978,7 @@ HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 ·
 | ① 选预设＋强制验卡 | 先检测真实 GPU / 显存 / Compute Capability（拦截 `T4` 降级与卡型不符，不通过直接停下不装任何东西），读取密鑰并生成配置 |
 | ② 部署引擎＋内置 API＋隧道 | 安装启动引擎（默认 Ollama + FlashAttention + Q8_0 KV Cache + 流式鉴权反代；可切 vLLM / llama.cpp），拉取模型并暴露 `https://.../v1` |
 | ③ 内置 API 自检 | 自动验证无 Key 返回 `401`、带 Key 拉取 `/v1/models` 并实测流式对话与首字延迟 |
-| ④ 定时监控（选用） | 每 60 秒原地刷新 GPU、引擎/隧道进程、API 探活与日志，维持 Kernel 活跃减少闲置断连 |
+| ④ 定时监控＋GPU 保活（选用） | 每 60 秒原地刷新 GPU、引擎/隧道进程与日志，并自动发送 1 条极短推理消息保持 GPU 活跃与权重常驻显存（GPU 繁忙时自动跳过不抢占队列） |
 | ⑤ 诊断日志 / 停止服务 | 查看完整日志或一键停止后台引擎与隧道 |
 
 **Colab 密鑰建议（左侧栏 🔑）**：
@@ -1382,16 +1382,19 @@ tps = chunks / gen_s if chunks > 0 else 0.0
 print(f'\\n--- 测速结果：首字延迟 {ttft if ttft is not None else total_s:.2f}s | 总耗时 {total_s:.2f}s | {chunks} 分片 (~{tps:.1f} tok/s) ✅ ---')
 """)
 
-C4_LLM = code("""#@title ④（选用）定时监控：每 60 秒原地刷新 GPU、LLM API 状态与引擎日志
-#@markdown 默认不停止，每分钟原地刷新一次状态（有助于维持 Jupyter Kernel 活跃，减少闲置断线）。
+C4_LLM = code("""#@title ④（选用）定时监控＋GPU 保活：每 60 秒刷新状态并向模型发一条极短消息保持 GPU 活跃
+#@markdown 默认不停止，每分钟原地刷新一次状态并触发一次轻量模型推理（维持 Jupyter Kernel 与 GPU 活跃、防止权重卸载与闲置断线）。
 #@markdown ⚠️ 监控期间会持续占用 Kernel 并消耗 GPU 计算单元；如需重跑上方单元格，请先按本格左侧 ⏹ 停止（不会关闭后台 LLM 与隧道）。
 INTERVAL_SECONDS = 60  #@param {type:"integer"}
 #@markdown 最长运行分钟数：`0` 表示默认不停止；填正整数（如 `120`）可在时间到时自动停止监控。
 MAX_MINUTES = 0  #@param {type:"integer"}
+#@markdown **每轮调用模型保活 GPU（推荐开启）**：每轮向模型发一条极短消息（`max_tokens=8`），保证 GPU 有真实计算活动且显存权重不卸载；若检测到 GPU 当前正在推理（利用率 ≥ 15%）则自动跳过本轮，避免抢占单并发队列。
+KEEP_GPU_WARM = True  #@param {type:"boolean"}
+PING_PROMPT = "只回OK"  #@param {type:"string"}
 #@markdown 原地刷新输出（强烈建议开启，避免长时间累积输出导致浏览器卡死）。
 CLEAR_OUTPUT = True  #@param {type:"boolean"}
 
-import itertools, json, os, subprocess, time, urllib.request
+import itertools, json, os, subprocess, time, urllib.error, urllib.request
 from pathlib import Path
 
 try:
@@ -1415,6 +1418,54 @@ def _pid_alive(pid):
     except OSError:
         return False
 
+def _query_gpu_util():
+    try:
+        p = subprocess.run(
+            ['nvidia-smi', '--query-gpu=utilization.gpu', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=10,
+        )
+        first = (p.stdout or '').strip().splitlines()[0].strip()
+        return int(float(first))
+    except Exception:
+        return 0
+
+def _ping_model(local_port, model_name, api_key, prompt_text):
+    url = f'http://127.0.0.1:{local_port}/v1/chat/completions'
+    hdrs = {'Content-Type': 'application/json'}
+    if api_key:
+        hdrs['Authorization'] = f'Bearer {api_key}'
+    base_payload = {
+        'model': model_name,
+        'messages': [{'role': 'user', 'content': (prompt_text or 'ping').strip() or 'ping'}],
+        'max_tokens': 8,
+        'temperature': 0,
+        'stream': False,
+    }
+    for extra in ({'reasoning_effort': 'none'}, {}):
+        payload = dict(base_payload, **extra)
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+            headers=hdrs,
+            method='POST',
+        )
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                ms = (time.monotonic() - t0) * 1000.0
+                data = json.loads(resp.read().decode('utf-8', errors='replace'))
+                msg = ((data.get('choices') or [{}])[0].get('message') or {})
+                reply = (msg.get('content') or msg.get('reasoning') or msg.get('reasoning_content') or '').strip()
+                reply = reply.replace('\\n', ' ')[:40]
+                return True, ms, reply
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and extra:
+                continue
+            return False, (time.monotonic() - t0) * 1000.0, f'HTTP {exc.code}'
+        except Exception as exc:
+            return False, (time.monotonic() - t0) * 1000.0, str(exc)
+    return False, 0.0, 'unknown error'
+
 def _render_once(tick):
     elapsed_min = (time.monotonic() - _start) / 60.0
     now_str = time.strftime('%Y-%m-%d %H:%M:%S %Z')
@@ -1422,20 +1473,22 @@ def _render_once(tick):
     if CLEAR_OUTPUT and clear_output is not None:
         clear_output(wait=True)
     print(f'=== ⏱ Colab LLM 定时监控｜第 {tick} 次刷新｜{now_str} ===')
-    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str}')
+    print(f'已运行：{elapsed_min:.1f} 分钟 | 间隔：{_interval} 秒 | 模式：{limit_str} | GPU保活：{"开" if KEEP_GPU_WARM else "关"}')
     st = json.loads(STATE_PATH.read_text(encoding='utf-8')) if STATE_PATH.is_file() else {}
     cfg = json.loads(CFG_PATH.read_text(encoding='utf-8')) if CFG_PATH.is_file() else {}
     eng_ok = _pid_alive(st.get('engine_pid'))
     tun_ok = _pid_alive(st.get('tunnel_pid'))
     prx_pid = st.get('auth_proxy_pid')
     prx_str = ('✅' if _pid_alive(prx_pid) else '❌') if prx_pid else '原生鉴权'
+    served_model = str(st.get('served_model') or cfg.get('alias') or cfg.get('model') or '')
     print(f"后台进程：引擎({'✅' if eng_ok else '❌'}) | 鉴权反代({prx_str}) | Cloudflare 隧道({'✅' if tun_ok else '❌'})")
     print(f"OpenAI Base URL : {st.get('openai_base_url') or '(未就绪)'}")
-    print(f"Served Model    : {st.get('served_model') or cfg.get('alias') or cfg.get('model')}")
+    print(f"Served Model    : {served_model}")
 
     local_port = int(st.get('local_port') or 11435)
     api_key = str(cfg.get('api_key') or '')
     hdrs = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+    api_ok = False
     try:
         t0 = time.monotonic()
         req = urllib.request.Request(f'http://127.0.0.1:{local_port}/v1/models', headers=hdrs)
@@ -1444,8 +1497,20 @@ def _render_once(tick):
             data = json.loads(resp.read().decode('utf-8', errors='replace'))
             ids = [m.get('id') for m in (data.get('data') or []) if isinstance(m, dict)]
             print(f'本地 API 探活    : ✅ HTTP 200 ({ms:.0f} ms) | models={ids}')
+            api_ok = True
     except Exception as exc:
         print(f'本地 API 探活    : ❌ 失败 ({exc})')
+
+    if KEEP_GPU_WARM and api_ok and served_model:
+        gpu_util = _query_gpu_util()
+        if gpu_util >= 15:
+            print(f'GPU 保活推理     : ⚡ GPU 当前活跃 ({gpu_util}%)，本轮跳过避免抢占队列')
+        else:
+            ok, ms, info = _ping_model(local_port, served_model, api_key, PING_PROMPT)
+            if ok:
+                print(f'GPU 保活推理     : ✅ HTTP 200 ({ms:.0f} ms) | 回复: {info!r}')
+            else:
+                print(f'GPU 保活推理     : ⚠️ 失败 ({ms:.0f} ms): {info}')
 
     print('\\n=== GPU 状态（nvidia-smi）===')
     try:
