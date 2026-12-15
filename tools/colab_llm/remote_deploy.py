@@ -20,12 +20,14 @@ import http.client
 import http.server
 import json
 import os
+import queue
 import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -171,6 +173,18 @@ def _ensure_comfy_handoff(comfy_url: str, ollama_port: int = 11434, max_wait_sec
         pass
 
 
+def _is_streaming_json_request(method: str, content_type: str, body: bytes | None) -> bool:
+    if method.upper() != "POST" or not body or len(body) > 50 * 1024 * 1024:
+        return False
+    if content_type and "json" not in content_type.lower():
+        return False
+    try:
+        obj = json.loads(body.decode("utf-8"))
+        return isinstance(obj, dict) and obj.get("stream") is True
+    except Exception:
+        return False
+
+
 def create_auth_proxy_server(
     listen_host: str,
     listen_port: int,
@@ -179,8 +193,17 @@ def create_auth_proxy_server(
     api_key: str,
     *,
     comfy_handoff_url: str = "",
+    upstream_api_key: str = "",
+    sse_keepalive_sec: float = 15.0,
+    sse_early_header_sec: float = 20.0,
 ) -> http.server.ThreadingHTTPServer:
-    """Create a zero-dependency streaming HTTP/1.1 reverse proxy enforcing API key auth."""
+    """Create a zero-dependency streaming HTTP/1.1 reverse proxy with API key auth & SSE prefill keepalive.
+
+    For `"stream": true` JSON POST requests, if the upstream takes longer than `sse_early_header_sec`
+    (e.g. 120K-256K cold prefill > Cloudflare's 100s HTTP 524 timeout), the proxy flushes HTTP 200
+    `text/event-stream` headers early and emits standard SSE comment heartbeats (`: keepalive\\n\\n`)
+    every `sse_keepalive_sec` seconds until upstream streaming begins (and on quiet event boundaries).
+    """
 
     class _AuthProxyHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -198,6 +221,178 @@ def create_auth_proxy_server(
             self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
             self.end_headers()
             self.wfile.write(body)
+
+        def _write_chunk(self, data: bytes) -> None:
+            if not data:
+                return
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii"))
+            self.wfile.write(data)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+
+        def _send_early_sse_headers(self) -> None:
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+        def _forward_sse_with_keepalive(self, body: bytes | None, fwd_headers: dict[str, str]) -> None:
+            ev_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=64)
+            stop_evt = threading.Event()
+            conn_box: list[http.client.HTTPConnection] = []
+
+            def _reader() -> None:
+                conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=1800)
+                conn_box.append(conn)
+                try:
+                    conn.request(self.command, self.path, body=body, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    ev_q.put(("headers", (resp.status, resp.reason, list(resp.getheaders()), resp.getheader("Content-Length"))))
+                    while not stop_evt.is_set():
+                        chunk = resp.read1(4096)
+                        if not chunk:
+                            break
+                        ev_q.put(("chunk", chunk))
+                    ev_q.put(("eof", None))
+                except Exception as exc:
+                    if not stop_evt.is_set():
+                        ev_q.put(("error", str(exc)))
+                finally:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+            worker = threading.Thread(target=_reader, daemon=True)
+            worker.start()
+
+            headers_sent = False
+            early_sse = False
+            chunked_out = False
+            upstream_status = 200
+            can_emit_comment = True
+            err_buf: list[bytes] = []
+            keep_sec = max(0.05, float(sse_keepalive_sec))
+            early_sec = max(0.05, float(sse_early_header_sec))
+
+            try:
+                first_wait = True
+                while True:
+                    wait_sec = early_sec if (first_wait and not headers_sent) else keep_sec
+                    first_wait = False
+                    try:
+                        kind, payload = ev_q.get(timeout=wait_sec)
+                    except queue.Empty:
+                        if not headers_sent:
+                            self._send_early_sse_headers()
+                            headers_sent = True
+                            early_sse = True
+                            chunked_out = True
+                        if chunked_out and can_emit_comment:
+                            self._write_chunk(b": keepalive\n\n")
+                        continue
+
+                    if kind == "headers":
+                        status, reason, resp_headers, content_len = payload
+                        upstream_status = int(status)
+                        if not headers_sent:
+                            is_chunked = content_len is None
+                            self.send_response(status, reason)
+                            has_cors = False
+                            for k, v in resp_headers:
+                                lk = k.lower()
+                                if lk in HOP_BY_HOP or lk == "content-length":
+                                    continue
+                                if lk == "access-control-allow-origin":
+                                    has_cors = True
+                                self.send_header(k, v)
+                            if not has_cors:
+                                self.send_header("Access-Control-Allow-Origin", "*")
+                            if is_chunked:
+                                self.send_header("Transfer-Encoding", "chunked")
+                                self.end_headers()
+                                headers_sent = True
+                                chunked_out = True
+                            else:
+                                # Non-chunked (e.g. 400/500 JSON error): collect full body then write once
+                                body_parts: list[bytes] = []
+                                while True:
+                                    k2, p2 = ev_q.get()
+                                    if k2 == "chunk":
+                                        body_parts.append(p2)
+                                    else:
+                                        break
+                                full = b"".join(body_parts)
+                                self.send_header("Content-Length", str(len(full)))
+                                self.end_headers()
+                                if full:
+                                    self.wfile.write(full)
+                                    self.wfile.flush()
+                                return
+                        elif upstream_status != 200:
+                            # Early HTTP 200 SSE already sent; collect error body to emit SSE error event
+                            continue
+
+                    elif kind == "chunk":
+                        if early_sse and upstream_status != 200:
+                            err_buf.append(payload)
+                            continue
+                        if not headers_sent:
+                            self._send_early_sse_headers()
+                            headers_sent = True
+                            chunked_out = True
+                        self._write_chunk(payload)
+                        can_emit_comment = payload.endswith(b"\n\n") or payload.endswith(b"\r\n\r\n")
+
+                    elif kind == "error":
+                        if not headers_sent:
+                            self._send_json(
+                                502,
+                                {
+                                    "error": {
+                                        "message": f"Upstream LLM proxy error: {payload}",
+                                        "type": "server_error",
+                                        "code": "upstream_error",
+                                    }
+                                },
+                            )
+                        elif chunked_out:
+                            err_evt = json.dumps({"error": {"message": f"Upstream LLM proxy error: {payload}"}}, ensure_ascii=False)
+                            self._write_chunk(f"data: {err_evt}\n\n".encode("utf-8"))
+                            self._write_chunk(b"data: [DONE]\n\n")
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        return
+
+                    elif kind == "eof":
+                        if early_sse and upstream_status != 200:
+                            raw_err = b"".join(err_buf).decode("utf-8", errors="replace").strip()
+                            try:
+                                parsed_err = json.loads(raw_err)
+                                if isinstance(parsed_err, dict) and "error" in parsed_err:
+                                    sse_err = json.dumps(parsed_err, ensure_ascii=False)
+                                else:
+                                    sse_err = json.dumps({"error": {"message": raw_err or f"HTTP {upstream_status}", "status": upstream_status}}, ensure_ascii=False)
+                            except Exception:
+                                sse_err = json.dumps({"error": {"message": raw_err or f"HTTP {upstream_status}", "status": upstream_status}}, ensure_ascii=False)
+                            self._write_chunk(f"data: {sse_err}\n\n".encode("utf-8"))
+                            self._write_chunk(b"data: [DONE]\n\n")
+                        if chunked_out:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        return
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            finally:
+                stop_evt.set()
+                for c in conn_box:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self.send_response(204)
@@ -257,10 +452,18 @@ def create_auth_proxy_server(
                 if lk in HOP_BY_HOP or lk in ("authorization", "x-api-key", "content-length"):
                     continue
                 fwd_headers[k] = v
+            if upstream_api_key:
+                fwd_headers["Authorization"] = f"Bearer {upstream_api_key}"
             if body is not None:
                 fwd_headers["Content-Length"] = str(len(body))
 
-            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=600)
+            if sse_keepalive_sec > 0 and _is_streaming_json_request(
+                self.command, str(self.headers.get("Content-Type") or ""), body
+            ):
+                self._forward_sse_with_keepalive(body, fwd_headers)
+                return
+
+            conn = http.client.HTTPConnection(upstream_host, upstream_port, timeout=1800)
             try:
                 conn.request(self.command, self.path, body=body, headers=fwd_headers)
                 resp = conn.getresponse()
@@ -1193,7 +1396,42 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         timeout_sec=max(int(args.ready_timeout), 2400),
         label="llama-server",
     )
-    return port, (args.alias or args.model), eng_proc.pid, None
+    expose_port = 11437
+    state.save(stage="starting_auth_proxy")
+    state.log(
+        f"启动 SSE 防 524 保活反代 127.0.0.1:{expose_port} -> 127.0.0.1:{port} "
+        "(长上下文预填充每 15s 自动发 SSE 心跳，避免 Cloudflare 100s HTTP 524)..."
+    )
+    proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
+    proxy_env = dict(os.environ, LLM_API_KEY=args.api_key or "")
+    proxy_cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--auth-proxy",
+        "--listen-port",
+        str(expose_port),
+        "--upstream-port",
+        str(port),
+    ]
+    if args.api_key:
+        proxy_cmd.extend(["--upstream-api-key", args.api_key])
+    proxy_proc = subprocess.Popen(
+        proxy_cmd,
+        env=proxy_env,
+        stdin=subprocess.DEVNULL,
+        stdout=proxy_log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    _wait_for_http_ready(
+        f"http://127.0.0.1:{expose_port}/health",
+        proxy_proc,
+        state,
+        headers=hdrs,
+        timeout_sec=30,
+        label="llama-server SSE Keepalive Proxy",
+    )
+    return expose_port, (args.alias or args.model), eng_proc.pid, proxy_proc.pid
 
 
 # ---------------------------------------------------------------- Orchestration
@@ -1342,10 +1580,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--work-dir", default=str(DEFAULT_WORK_DIR))
     ap.add_argument("--config", default="", help="Optional JSON config file with deploy options")
     ap.add_argument("--status", action="store_true", help="Print current deploy status JSON and exit")
-    ap.add_argument("--auth-proxy", action="store_true", help="Internal mode: run streaming Bearer auth proxy")
+    ap.add_argument("--auth-proxy", action="store_true", help="Internal mode: run streaming Bearer auth + SSE keepalive proxy")
     ap.add_argument("--listen-host", default="127.0.0.1")
     ap.add_argument("--listen-port", type=int, default=11435)
     ap.add_argument("--upstream-port", type=int, default=11434)
+    ap.add_argument("--upstream-api-key", default="", help="Optional Bearer key to inject when forwarding to upstream engine")
+    ap.add_argument("--sse-keepalive-sec", type=float, default=15.0, help="SSE prefill keepalive comment interval seconds (0=off)")
+    ap.add_argument("--sse-early-header-sec", type=float, default=20.0, help="Seconds before flushing early HTTP 200 SSE headers during long prefill")
     ap.add_argument("--comfy-handoff-url", default="", help="Optional local ComfyUI URL for two-way VRAM handoff")
     ap.add_argument("--keep-alive", default="60m", help="OLLAMA_KEEP_ALIVE duration (default 60m)")
     ap.add_argument("--skip-warmup", action="store_true", help="Skip immediate VRAM pre-warmup after ollama create")
@@ -1366,8 +1607,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--kv-cache-type",
         default="",
-        choices=("", "f16", "q8_0", "q4_0"),
-        help="KV cache precision (f16 lossless on VRAM-abundant GPUs, or q8_0/q4_0)",
+        choices=("", "auto", "f16", "q8_0", "q4_0"),
+        help="KV cache precision (auto/f16/q8_0/q4_0)",
     )
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.90, help="vLLM GPU memory utilization")
     ap.add_argument("--tool-call-parser", default="", help="vLLM --tool-call-parser (e.g. hermes, mistral)")
@@ -1402,10 +1643,14 @@ def main(argv: list[str] | None = None) -> int:
             args.upstream_port,
             args.api_key,
             comfy_handoff_url=args.comfy_handoff_url,
+            upstream_api_key=args.upstream_api_key,
+            sse_keepalive_sec=args.sse_keepalive_sec,
+            sse_early_header_sec=args.sse_early_header_sec,
         )
         print(
             f"[auth_proxy] Listening on http://{args.listen_host}:{args.listen_port} "
             f"-> 127.0.0.1:{args.upstream_port} (auth={'on' if args.api_key else 'off'}, "
+            f"sse_keepalive={args.sse_keepalive_sec}s/{args.sse_early_header_sec}s, "
             f"comfy_handoff={args.comfy_handoff_url or 'off'})",
             flush=True,
         )

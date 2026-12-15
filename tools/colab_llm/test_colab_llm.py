@@ -301,6 +301,127 @@ class AuthProxyTests(unittest.TestCase):
             upstream.shutdown()
             upstream.server_close()
 
+    def test_sse_prefill_keepalive_prevents_cf_524_and_preserves_errors(self) -> None:
+        import time
+
+        seen_auth: list[str] = []
+
+        class _SlowPrefillUpstream(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                seen_auth.append(str(self.headers.get("Authorization") or ""))
+                n = int(self.headers.get("Content-Length") or "0")
+                req_data = json.loads(self.rfile.read(n).decode("utf-8"))
+                mode = req_data.get("mode", "slow_ok")
+                if mode == "fast_err":
+                    body = json.dumps({"error": {"message": "bad prompt"}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                # Simulate long cold prefill exceeding early header threshold
+                time.sleep(0.55)
+                if mode == "slow_err":
+                    body = json.dumps({"error": {"message": "Context size has been exceeded."}}).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in (
+                    'data: {"delta":"prefill_done"}\n\n',
+                    "data: [DONE]\n\n",
+                ):
+                    b = part.encode("utf-8")
+                    self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
+                    self.wfile.flush()
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+
+        upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SlowPrefillUpstream)
+        up_port = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+        proxy = remote_deploy.create_auth_proxy_server(
+            "127.0.0.1",
+            0,
+            "127.0.0.1",
+            up_port,
+            "sk-client",
+            upstream_api_key="sk-upstream",
+            sse_keepalive_sec=0.15,
+            sse_early_header_sec=0.15,
+        )
+        proxy_port = proxy.server_address[1]
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+
+        try:
+            # 1. Slow prefill -> headers arrive early (<0.4s), includes ': keepalive' + real SSE data
+            t0 = time.monotonic()
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"stream": True, "mode": "slow_ok"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer sk-client"},
+            )
+            r = conn.getresponse()
+            hdr_elapsed = time.monotonic() - t0
+            self.assertEqual(r.status, 200)
+            self.assertLess(hdr_elapsed, 0.45, f"Headers should flush early before prefill finishes, got {hdr_elapsed:.2f}s")
+            payload = r.read().decode("utf-8")
+            self.assertIn(": keepalive\n\n", payload)
+            self.assertIn('"delta":"prefill_done"', payload)
+            self.assertIn("data: [DONE]", payload)
+            conn.close()
+
+            # 2. Fast 400 error (<0.15s) -> preserves exact HTTP 400 status
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"stream": True, "mode": "fast_err"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer sk-client"},
+            )
+            r = conn.getresponse()
+            self.assertEqual(r.status, 400)
+            self.assertIn("bad prompt", r.read().decode("utf-8"))
+            conn.close()
+
+            # 3. Slow 400 error after early 200 -> emits SSE error event cleanly
+            conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=5)
+            conn.request(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"stream": True, "mode": "slow_err"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": "Bearer sk-client"},
+            )
+            r = conn.getresponse()
+            self.assertEqual(r.status, 200)
+            err_stream = r.read().decode("utf-8")
+            self.assertIn(": keepalive\n\n", err_stream)
+            self.assertIn("Context size has been exceeded.", err_stream)
+            self.assertIn("data: [DONE]", err_stream)
+            conn.close()
+
+            self.assertTrue(all(a == "Bearer sk-upstream" for a in seen_auth), seen_auth)
+        finally:
+            proxy.shutdown()
+            proxy.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+
 
 class CompactLogTests(unittest.TestCase):
     def test_clean_log_line_strips_ansi_and_braille_spinners(self) -> None:
