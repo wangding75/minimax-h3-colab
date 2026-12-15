@@ -880,6 +880,194 @@ def cmd_monitor(args: argparse.Namespace) -> int:
         return 0
 
 
+def _parse_prometheus_metrics(text: str) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for raw in (text or "").splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split()
+        if len(parts) >= 2:
+            key = parts[0].split("{", 1)[0]
+            try:
+                out[key] = float(parts[-1])
+            except ValueError:
+                pass
+    return out
+
+
+def _probe_api_activity(base_url: str, api_key: str = "local-proxy", timeout: int = 10) -> dict[str, Any]:
+    """Query llama-server /metrics and /slots (via local proxy or direct URL) to detect live API activity."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    base = base_url.rstrip("/")
+
+    metrics: dict[str, float] = {}
+    slots: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    try:
+        req = urllib.request.Request(f"{base}/metrics", headers=headers)
+        with opener.open(req, timeout=timeout) as r:
+            metrics = _parse_prometheus_metrics(r.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        errors.append(f"/metrics: {exc}")
+
+    try:
+        req = urllib.request.Request(f"{base}/slots", headers=headers)
+        with opener.open(req, timeout=timeout) as r:
+            parsed = json.loads(r.read().decode("utf-8", errors="replace"))
+            if isinstance(parsed, list):
+                slots = parsed
+    except Exception as exc:
+        errors.append(f"/slots: {exc}")
+
+    if not metrics and not slots:
+        return {"ok": False, "error": "; ".join(errors) or "unreachable"}
+
+    req_proc = int(metrics.get("llamacpp:requests_processing", 0.0))
+    req_def = int(metrics.get("llamacpp:requests_deferred", 0.0))
+    prompt_toks = float(metrics.get("llamacpp:prompt_tokens_total", 0.0))
+    pred_toks = float(metrics.get("llamacpp:tokens_predicted_total", 0.0))
+    busy_slots = sum(1 for s in slots if bool(s.get("is_processing")))
+    busy = (req_proc > 0) or (req_def > 0) or (busy_slots > 0)
+    return {
+        "ok": True,
+        "busy": busy,
+        "requests_processing": req_proc,
+        "requests_deferred": req_def,
+        "prompt_tokens": prompt_toks,
+        "predicted_tokens": pred_toks,
+        "busy_slots": busy_slots,
+        "total_slots": len(slots),
+    }
+
+
+def cmd_idle_stop(args: argparse.Namespace) -> int:
+    try:
+        session = _resolve_monitor_session(args.session)
+    except RuntimeError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
+    base_url = str(args.base_url or "http://127.0.0.1:8191").rstrip("/")
+    api_key = str(args.api_key or "local-proxy")
+    idle_limit = max(60.0, float(args.idle_minutes) * 60.0)
+    check_sec = max(5.0, float(args.check_seconds))
+    keepalive_sec = max(0.0, float(args.keepalive_seconds))
+
+    print(
+        f"⏱️ 启动空闲自动停机看门狗 | session={session} | api={base_url} | "
+        f"空闲阈值={idle_limit / 60.0:g} 分钟 | 巡检间隔={check_sec:g}s | 保活间隔={keepalive_sec:g}s",
+        flush=True,
+    )
+
+    now = time.monotonic()
+    last_active = now
+    last_keepalive = now
+    prev_prompt: float | None = None
+    prev_pred: float | None = None
+    consecutive_offline = 0
+    tick = 0
+
+    try:
+        while True:
+            tick += 1
+            now = time.monotonic()
+            probe = _probe_api_activity(base_url, api_key=api_key, timeout=12)
+
+            if probe.get("ok"):
+                consecutive_offline = 0
+                cur_prompt = float(probe["prompt_tokens"])
+                cur_pred = float(probe["predicted_tokens"])
+                busy = bool(probe["busy"])
+
+                delta_toks = 0.0
+                if prev_prompt is None or prev_pred is None:
+                    # First baseline read
+                    prev_prompt, prev_pred = cur_prompt, cur_pred
+                else:
+                    if cur_prompt < prev_prompt or cur_pred < prev_pred:
+                        # Server restarted; treat as fresh activity
+                        delta_toks = 1.0
+                    else:
+                        delta_toks = (cur_prompt - prev_prompt) + (cur_pred - prev_pred)
+                    prev_prompt, prev_pred = cur_prompt, cur_pred
+
+                if busy or delta_toks > 0:
+                    last_active = now
+                    if tick == 1 or tick % 4 == 0 or delta_toks > 0:
+                        print(
+                            f"[{time.strftime('%H:%M:%S')}] 🔥 活跃中 | 槽位 {probe['busy_slots']}/{probe['total_slots']} | "
+                            f"累计 prompt={int(cur_prompt)} gen={int(cur_pred)} (+{int(delta_toks)}) | 空闲计时归零",
+                            flush=True,
+                        )
+                else:
+                    idle_sec = now - last_active
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] 💤 空闲 {idle_sec / 60.0:.1f} / {idle_limit / 60.0:g} 分钟 "
+                        f"| 累计 prompt={int(cur_prompt)} gen={int(cur_pred)}",
+                        flush=True,
+                    )
+                    if idle_sec >= idle_limit:
+                        print(
+                            f"[{time.strftime('%H:%M:%S')}] 🔍 已达空闲阈值，5 秒后二次确认无新请求...",
+                            flush=True,
+                        )
+                        time.sleep(5)
+                        confirm = _probe_api_activity(base_url, api_key=api_key, timeout=12)
+                        if confirm.get("ok") and (
+                            confirm.get("busy")
+                            or float(confirm["prompt_tokens"]) > cur_prompt
+                            or float(confirm["predicted_tokens"]) > cur_pred
+                        ):
+                            last_active = time.monotonic()
+                            prev_prompt = float(confirm["prompt_tokens"])
+                            prev_pred = float(confirm["predicted_tokens"])
+                            print(f"[{time.strftime('%H:%M:%S')}] ⚡ 二次确认检测到新请求，取消停机并归零计时！", flush=True)
+                        else:
+                            print(
+                                f"[{time.strftime('%H:%M:%S')}] 🛑 确认连续 {idle_sec / 60.0:.1f} 分钟无 API 调用，"
+                                f"正在自动关闭 Colab 运行时：{session} ...",
+                                flush=True,
+                            )
+                            stop_out = run_colab("stop", "-s", session, timeout=180, check=False)
+                            if stop_out.strip():
+                                print(stop_out.strip(), flush=True)
+                            _clear_watchdog(session)
+                            _, raw_usage = query_usage()
+                            print("=== 自动停机后算力核对 (colab usage) ===", flush=True)
+                            print(raw_usage or "(unavailable)", flush=True)
+                            return 0
+            else:
+                consecutive_offline += 1
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] ⚠️ API 探活失败 ({consecutive_offline}/3): {probe.get('error')}",
+                    flush=True,
+                )
+                if consecutive_offline >= 3:
+                    active_names, _ = list_active_sessions()
+                    if session not in active_names:
+                        print(f"[{time.strftime('%H:%M:%S')}] ℹ️ 会话 {session} 已停止，看门狗自动退出。", flush=True)
+                        return 0
+                    consecutive_offline = 0
+
+            # Keep Colab Jupyter Kernel alive ONLY while session is still within active window
+            now2 = time.monotonic()
+            if keepalive_sec > 0 and (now2 - last_keepalive) >= keepalive_sec and (now2 - last_active) < idle_limit:
+                try:
+                    remote_exec(session, "import time; print('KB_OK', int(time.time()))", timeout=30, tries=2)
+                    print(f"[{time.strftime('%H:%M:%S')}] 💓 Jupyter Kernel 保活心跳 OK ({session})", flush=True)
+                except Exception as exc:
+                    print(f"[{time.strftime('%H:%M:%S')}] ⚠️ 保活心跳异常（忽略并继续巡检）: {exc}", flush=True)
+                last_keepalive = time.monotonic()
+
+            time.sleep(check_sec)
+    except KeyboardInterrupt:
+        print("\n⏹ 已手动停止空闲停机看门狗。")
+        return 0
+
+
 def cmd_sessions(_args: argparse.Namespace) -> int:
     _, raw_sess = list_active_sessions()
     print("=== colab sessions ===")
@@ -991,6 +1179,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("-s", "--session", default="", help="会话名（留空自动选中当前唯一 llm-* 会话）")
     p_mon.add_argument("--watch", "-w", type=int, default=0, help="每隔 N 秒持续刷新（0=打印一次后退出）")
     p_mon.set_defaults(func=cmd_monitor)
+
+    p_idle = sub.add_parser("idle-stop", help="定时检测 API 调用活跃度；超过阈值无调用自动关闭 Colab 运行时（活跃期自动保活）")
+    p_idle.add_argument("-s", "--session", default="", help="会话名（留空自动选中当前唯一 llm-* 会话）")
+    p_idle.add_argument("--idle-minutes", type=float, default=10.0, help="连续无 API 调用多少分钟后自动停机（默认 10）")
+    p_idle.add_argument("--check-seconds", type=float, default=30.0, help="巡检间隔秒数（默认 30）")
+    p_idle.add_argument("--keepalive-seconds", type=float, default=420.0, help="活跃期间 Jupyter Kernel 保活心跳间隔秒数（0=关闭，默认 420）")
+    p_idle.add_argument("--base-url", default="http://127.0.0.1:8191", help="检测目标 API 根地址（默认本机反代 http://127.0.0.1:8191）")
+    p_idle.add_argument("--api-key", default="local-proxy", help="访问 API 根地址的 Bearer Key（默认 local-proxy）")
+    p_idle.set_defaults(func=cmd_idle_stop)
 
     p_ls = sub.add_parser("sessions", help="查看活跃 Colab 会话与算力消耗")
     p_ls.set_defaults(func=cmd_sessions)

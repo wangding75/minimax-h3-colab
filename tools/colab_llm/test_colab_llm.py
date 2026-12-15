@@ -481,6 +481,45 @@ class CliSafetyFlowTests(unittest.TestCase):
         self.assertEqual(mon_args.session, "llm-g4-1")
         self.assertEqual(mon_args.watch, 5)
 
+    def test_idle_stop_metrics_parsing_and_shutdown_trigger(self) -> None:
+        raw = (
+            "# HELP llamacpp:prompt_tokens_total Total prompt tokens\n"
+            "llamacpp:prompt_tokens_total 731916\n"
+            "llamacpp:tokens_predicted_total 104609\n"
+            "llamacpp:requests_processing 0\n"
+            "llamacpp:requests_deferred 0\n"
+        )
+        parsed = colab_llm._parse_prometheus_metrics(raw)
+        self.assertEqual(parsed["llamacpp:prompt_tokens_total"], 731916.0)
+        self.assertEqual(parsed["llamacpp:tokens_predicted_total"], 104609.0)
+        self.assertEqual(parsed["llamacpp:requests_processing"], 0.0)
+
+        # Simulate: tick 1 active -> tick 2 idle past threshold -> confirm still idle -> calls colab stop!
+        probes = [
+            {"ok": True, "busy": True, "requests_processing": 1, "requests_deferred": 0, "prompt_tokens": 100.0, "predicted_tokens": 50.0, "busy_slots": 1, "total_slots": 2},
+            {"ok": True, "busy": False, "requests_processing": 0, "requests_deferred": 0, "prompt_tokens": 100.0, "predicted_tokens": 50.0, "busy_slots": 0, "total_slots": 2},
+            {"ok": True, "busy": False, "requests_processing": 0, "requests_deferred": 0, "prompt_tokens": 100.0, "predicted_tokens": 50.0, "busy_slots": 0, "total_slots": 2},
+        ]
+        clock = iter([0.0, 0.0, 0.0, 610.0, 615.0])
+        stop_calls: list[tuple] = []
+
+        def _fake_run_colab(*args, **kwargs):
+            stop_calls.append(args)
+            return "stopped"
+
+        with (
+            mock.patch.object(colab_llm, "_probe_api_activity", side_effect=probes),
+            mock.patch.object(colab_llm, "run_colab", side_effect=_fake_run_colab),
+            mock.patch.object(colab_llm, "query_usage", return_value=(2600.0, "Usage rate: 0.00/hr")),
+            mock.patch.object(colab_llm.time, "monotonic", side_effect=lambda: next(clock)),
+            mock.patch.object(colab_llm.time, "sleep", return_value=None),
+        ):
+            rc = colab_llm.main(
+                ["idle-stop", "-s", "llm-test-idle", "--idle-minutes", "10", "--check-seconds", "5", "--keepalive-seconds", "0"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn(("stop", "-s", "llm-test-idle"), stop_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
