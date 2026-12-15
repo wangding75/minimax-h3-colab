@@ -796,6 +796,10 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
         modelfile_lines.append(f"PARAMETER num_batch {num_batch}")
     if getattr(args, "top_p", None) is not None:
         modelfile_lines.append(f"PARAMETER top_p {float(args.top_p)}")
+    if getattr(args, "top_k", None) is not None:
+        modelfile_lines.append(f"PARAMETER top_k {int(args.top_k)}")
+    if getattr(args, "min_p", None) is not None:
+        modelfile_lines.append(f"PARAMETER min_p {float(args.min_p)}")
     if args.repeat_penalty is not None:
         modelfile_lines.append(f"PARAMETER repeat_penalty {float(args.repeat_penalty)}")
     mf_path = state.work_dir / "Modelfile"
@@ -936,6 +940,58 @@ def _detect_cuda_arch_tag() -> tuple[str, str]:
     return "native", "native"
 
 
+def _fast_download_llamacpp_gguf(
+    hf_model: str,
+    state: DeployState,
+    env: dict[str, str],
+    drive_root: Path | None,
+) -> str | None:
+    """Fast-download matching GGUF file(s) via huggingface_hub + hf_xet (5-10x faster than libcurl -hf).
+
+    Returns local path to the GGUF (or shard 00001) on success, or None to fall back to `llama-server -hf`.
+    """
+    if ":" not in hf_model:
+        return None
+    repo_id, quant = hf_model.rsplit(":", 1)
+    repo_id = repo_id.strip()
+    quant = quant.strip()
+    if not repo_id or not quant:
+        return None
+    try:
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+        os.environ["HF_XET_CHUNK_CACHE_SIZE_BYTES"] = "0"
+        _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_xet"], state, env=env, timeout=180)
+        from huggingface_hub import HfApi, hf_hub_download  # type: ignore
+
+        token = env.get("HF_TOKEN") or None
+        api = HfApi(token=token)
+        files = [f for f in api.list_repo_files(repo_id) if f.lower().endswith(".gguf")]
+        q_low = quant.lower()
+        exact = [f for f in files if f.lower().endswith(f".{q_low}.gguf") or f.lower().endswith(f"-{q_low}.gguf")]
+        if not exact:
+            # Handle sharded directory / filename patterns like Q5_K_M/model-00001-of-00002.gguf
+            exact = [f for f in files if f"/{q_low}/" in f.lower() or f"-{q_low}-" in f.lower() or f".{q_low}-" in f.lower()]
+        if not exact:
+            return None
+        exact.sort()
+        dest_dir = (drive_root / "llama_cpp_models" / repo_id.replace("/", "__")) if drive_root is not None else (Path("/content/gguf_models") / repo_id.replace("/", "__"))
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        state.save(stage="downloading_gguf")
+        state.log(f"使用 hf_xet 高速下载 {repo_id} ({quant}, 共 {len(exact)} 个文件) -> {dest_dir} ...")
+        t0 = time.monotonic()
+        local_paths: list[str] = []
+        for fn in exact:
+            lp = hf_hub_download(repo_id=repo_id, filename=fn, local_dir=str(dest_dir), token=token)
+            local_paths.append(lp)
+        dt = max(0.1, time.monotonic() - t0)
+        tot_gib = sum(os.path.getsize(p) for p in local_paths) / (1024**3)
+        state.log(f"✅ hf_xet 下载完成：{tot_gib:.2f} GiB，耗时 {dt:.1f}s ({tot_gib * 1024 / dt:.0f} MiB/s)")
+        return local_paths[0]
+    except Exception as exc:
+        state.log(f"⚠️ hf_xet 预下载未命中（回退 llama-server -hf 原生下载）：{exc}")
+        return None
+
+
 def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
     state.save(stage="installing_llamacpp")
     cmake_arch, arch_tag = _detect_cuda_arch_tag()
@@ -1036,10 +1092,11 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         total_ctx = slot_ctx * pool_mult
     else:
         total_ctx = slot_ctx
+    local_gguf = _fast_download_llamacpp_gguf(hf_model, state, env, drive_root)
+    model_flags = ["-m", local_gguf] if local_gguf else ["-hf", hf_model]
     cmd = [
         bin_path,
-        "-hf",
-        hf_model,
+        *model_flags,
         "--host",
         "127.0.0.1",
         "--port",
@@ -1071,6 +1128,10 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     ]
     if getattr(args, "top_p", None) is not None:
         cmd.extend(["--top-p", str(float(args.top_p))])
+    if getattr(args, "top_k", None) is not None:
+        cmd.extend(["--top-k", str(int(args.top_k))])
+    if getattr(args, "min_p", None) is not None:
+        cmd.extend(["--min-p", str(float(args.min_p))])
     if args.repeat_penalty is not None:
         cmd.extend(["--repeat-penalty", str(float(args.repeat_penalty))])
     if args.api_key:
@@ -1133,6 +1194,10 @@ def _apply_preset_defaults(args: argparse.Namespace) -> None:
         args.temperature = float(p["temperature"])
     if args.top_p is None and "top_p" in p:
         args.top_p = float(p["top_p"])
+    if args.top_k is None and "top_k" in p:
+        args.top_k = int(p["top_k"])
+    if args.min_p is None and "min_p" in p:
+        args.min_p = float(p["min_p"])
     if args.repeat_penalty is None and "repeat_penalty" in p:
         args.repeat_penalty = float(p["repeat_penalty"])
     if args.min_vram_gb <= 0:
@@ -1261,6 +1326,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ctx", type=int, default=None, help="Context window (num_ctx / max-model-len)")
     ap.add_argument("--temperature", type=float, default=None, help="Default temperature for Ollama/llama-server")
     ap.add_argument("--top-p", type=float, default=None, help="Optional top_p sampling parameter")
+    ap.add_argument("--top-k", type=int, default=None, help="Optional top_k sampling parameter")
+    ap.add_argument("--min-p", type=float, default=None, help="Optional min_p sampling parameter")
     ap.add_argument("--repeat-penalty", type=float, default=None, help="Optional repeat_penalty for Ollama/llama-server")
     ap.add_argument("--num-parallel", type=int, default=None, help="Concurrency slots (0=auto/unrestricted; >0=explicit)")
     ap.add_argument("--num-batch", type=int, default=None, help="Prefill batch size (Ollama num_batch / llama-server -b)")

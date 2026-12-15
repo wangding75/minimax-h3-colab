@@ -108,7 +108,7 @@ class GpuGuardTests(unittest.TestCase):
 class PresetAndSpecTests(unittest.TestCase):
     def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
         self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
-        self.assertEqual(len(presets.PRESETS), 15)
+        self.assertEqual(len(presets.PRESETS), 16)
 
         seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
@@ -161,6 +161,10 @@ class PresetAndSpecTests(unittest.TestCase):
         self.assertEqual(presets.get_preset("a100-80g-gpt-oss-unc")["ubatch_size"], 2048)
         self.assertEqual(presets.get_preset("g4-gpt-oss-unc")["engine"], "llamacpp")
         self.assertTrue(presets.get_preset("g4-gpt-oss-unc")["model"].endswith(":MXFP4_MOE"))
+        self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["engine"], "llamacpp")
+        self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["num_ctx"], 262144)
+        self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["num_parallel"], 2)
+        self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["top_k"], 20)
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()

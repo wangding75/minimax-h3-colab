@@ -983,6 +983,7 @@ HEAD_LLM = md("""# Google Colab 多场景 LLM OpenAI API（强制前置验卡 ·
 | `a100-80g-deepseek-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/huihui-ai_DeepSeek-R1-Distill-Llama-70B-abliterated-GGUF:Q5_K_S` | 128K / auto | **80G 70B 深度推理**：DeepSeek-R1 Llama 70B **`Q5_K_S`**（45.3 GiB，官方 temp=0.6） |
 | `a100-80g-llama-70b-unc` | 逆向 + Code | `A100 80G` (≥74G) | ollama | `hf.co/bartowski/Llama-3.3-70B-Instruct-abliterated-GGUF:Q5_K_S` | 128K / auto | **80G 70B 非思考直出主力**：Meta Llama 3.3 70B **`Q5_K_S`**（45.3 GiB） |
 | `a100-80g-gpt-oss-unc` | 逆向分析 | `A100 80G` (≥74G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) | **80G 120B 逆向天花板**：OpenAI 原生 **`MXFP4_MOE`** + 无损 `f16` 4 槽共享池 |
+| `g4-qwen35-122b-unc` | 逆向 + Code + 写作 | `G4` (≥88G) | llamacpp | `mradermacher/Qwen3.5-122B-A10B-abliterated-i1-GGUF:i1-Q5_K_S` | 256K / 2 (共享池) | **🏆 G4 96GB 2026 智商天花板**：122B-A10B imatrix 5-bit（78.4 GiB），2×256K 共享池 + 官方思考采样 |
 | `g4-re` | 逆向分析 | `G4` (≥88G) | ollama | `gpt-oss:120b` | 128K / auto | G4 96GB OpenAI 原版 GPT-OSS 120B |
 | `g4-gpt-oss-unc` | 逆向分析 | `G4` (≥88G) | llamacpp | `mradermacher/gpt-oss-120b-abliterated-GGUF:MXFP4_MOE` | 128K / 4 (共享池) | G4 96GB 去审查 GPT-OSS 120B 原生 **`MXFP4_MOE`** |
 | `g4-code` | Code 开发 | `G4` (≥88G) | ollama | `qwen3-coder-next` | 256K / auto | G4 96GB 原版 Qwen3-Coder-Next 80B-A3B，自动 4 并发 |
@@ -1062,6 +1063,8 @@ ubatch_size = cfg.get('ubatch_size')
 kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
 temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
 top_p = cfg.get('top_p')
+top_k = cfg.get('top_k')
+min_p = cfg.get('min_p')
 repeat_penalty = (
     float(OVERRIDE_REPEAT_PENALTY)
     if float(OVERRIDE_REPEAT_PENALTY) > 0
@@ -1138,6 +1141,8 @@ LLM_DEPLOY_CFG = {
     'kv_cache_type': kv_cache_type,
     'temperature': temperature,
     'top_p': top_p,
+    'top_k': top_k,
+    'min_p': min_p,
     'repeat_penalty': repeat_penalty,
     'gpu_memory_utilization': 0.90,
     'tool_call_parser': cfg.get('tool_call_parser', ''),
@@ -2687,6 +2692,8 @@ ubatch_size = cfg.get('ubatch_size')
 kv_cache_type = str(cfg.get('kv_cache_type') or 'q8_0')
 temperature = float(OVERRIDE_TEMPERATURE) if float(OVERRIDE_TEMPERATURE) >= 0 else float(cfg['temperature'])
 top_p = cfg.get('top_p')
+top_k = cfg.get('top_k')
+min_p = cfg.get('min_p')
 repeat_penalty = cfg.get('repeat_penalty')
 
 print('=== 📋 当前所选 80G 满血 LLM 预设 ===')
@@ -2751,6 +2758,8 @@ LLM_DEPLOY_CFG = {
     'kv_cache_type': kv_cache_type,
     'temperature': temperature,
     'top_p': top_p,
+    'top_k': top_k,
+    'min_p': min_p,
     'repeat_penalty': repeat_penalty,
     'keep_alive': OLLAMA_KEEP_ALIVE,
     'skip_warmup': not bool(PREWARM_LLM),
