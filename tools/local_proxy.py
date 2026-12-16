@@ -538,7 +538,15 @@ def create_proxy_app(
                     status=502,
                 )
 
+        prepared = False
         try:
+            # Do not cap total streaming wall-clock time (long 400K-768K cold prefills + deep reasoning
+            # can legitimately exceed 660s); rely on connect + per-chunk sock_read timeouts instead.
+            req_timeout = aiohttp.ClientTimeout(
+                total=None,
+                sock_connect=30.0,
+                sock_read=max(300.0, float(timeout_seconds)),
+            )
             async with session.request(
                 req.method,
                 target_url,
@@ -546,7 +554,7 @@ def create_proxy_app(
                 data=body_bytes,
                 proxy=proxy_arg,
                 allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                timeout=req_timeout,
             ) as upstream_resp:
                 resp = web.StreamResponse(status=upstream_resp.status)
                 for k, v in upstream_resp.headers.items():
@@ -554,11 +562,20 @@ def create_proxy_app(
                         continue
                     resp.headers.add(k, v)
                 await resp.prepare(req)
+                prepared = True
                 async for chunk in upstream_resp.content.iter_any():
                     await resp.write(chunk)
                 await resp.write_eof()
                 return resp
         except Exception as exc:
+            if prepared:
+                # Headers already flushed to client; never return a second HTTP 502 response on the same stream.
+                print(f"[local_proxy] Mid-stream upstream error ({upstream}): {exc}", file=sys.stderr, flush=True)
+                try:
+                    await resp.write_eof()
+                except Exception:
+                    pass
+                return resp
             return web.json_response(
                 {
                     "error": {
