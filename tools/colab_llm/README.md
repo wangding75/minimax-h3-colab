@@ -2,18 +2,23 @@
 
 覆盖 **逆向分析（`re`）**、**Code 开发（`code`）**、**中文写作与漫剧剧本（`writing`）** 三大场景，支持 **Ollama / vLLM / llama.cpp** 三引擎，面向本机已登录的 `google-colab-cli 0.7.4` 打造。
 
-## 核心安全设计
+## 核心安全与稳定性设计（已固化全部踩坑修复）
 
-1. **强制前置验卡（先查卡再装机）**：
-   - 开机后第一步立刻运行 `check_gpu.py`，在安装任何依赖或拉取模型前校验真实显卡型号、显存与 Compute Capability。
-   - **拦截静默降级 `T4`（15 GB / CC 7.5）**、**拦截卡型不符**（如要 `G4` 却分到 `L4`，或要 `L4` 却意外开了更贵的 `A100`）。
-   - 验卡不通过默认**立即执行 `colab stop` 止损**（可加 `--retry-downgrade 2` 自动重抽）。
-2. **全引擎默认 Bearer / X-API-Key 鉴权**：
-   - `vLLM` 与 `llama-server` 启用原生 `--api-key`；
-   - `Ollama` 自动前置一层零依赖流式鉴权反代（`11435 -> 11434`），避免 `trycloudflare.com` 裸奔。
-3. **短轮询防断连 + 可选自动停机看门狗**：
-   - 模型拉取与加载在远端后台运行，本机每 10 秒短轮询状态，不会因 `colab exec` 长连接断线而中断。
-   - 支持 `--auto-stop-minutes 120` 防止忘关烧算力；`stop` 后自动跑 `colab usage` 核对费率归零。
+1. **强制前置验卡 + 内存校验（先查卡再装机）**：
+   - 开机后第一步立刻运行 `check_gpu.py`，校验真实显卡型号（`L4` / `A100` / `H100` / `G4`）、显存、Compute Capability 与系统内存（`--min-ram-gb`，防止超大 Engram 模型落到低内存机型）。
+   - **拦截静默降级 `T4`（15 GB / CC 7.5）** 与 **卡型不符**，不通过默认立即 `colab stop` 止损。
+2. **多卡候选池轮询 + 无限重试 + 网页端会话一键接管**：
+   - `start --gpu-pool H100,G4,A100-80G --retry-503 -1` 自动轮询三卡（`A100-80G` 自动附带 `--high-mem`，`H100`/`G4` 自动省略避免 400），抢到哪张自动适配哪张的显存阶梯。
+   - 若在 Colab 网页端抢到了卡，可用 `adopt` 一键把 `[?]` 端点注册到 `colab-cli`，无缝接管保活与部署。
+3. **全引擎鉴权 + 远端 SSE 预填充防 524 保活反代**：
+   - Ollama（`11435`）、llama-server（`11437`）、vLLM（`8001`）均内置零依赖流式鉴权 + **SSE 防 524 保活反代**（长上下文冷预填充超过 20s 自动提前回响应头并每 15s 推 `: keepalive\n\n`，彻底消除 Cloudflare 100s `HTTP 524`）。
+   - 本机固定反代 [local_proxy.py](../local_proxy.py) 取消流式总时长上限（`total=None`）并修复中途异常重复写 502 头（彻底消除超长请求 `InvalidHTTPResponse`），且切换隧道前先走 **Cloudflare 权威 DoH 预检**（防止本机 DNS 负缓存 `NXDOMAIN`）。
+4. **持久保活（防 30 分钟空闲回收）+ 直连优先防代理 `SSLEOFError`**：
+   - `run_colab()` 默认直连 Google（绕开易抖动本地代理，仅连接失败时回退代理）。
+   - 新增 `keepalive --daemon` 子命令与 `start --keepalive` 开关：每 5 分钟向 Jupyter Kernel 发送直连心跳（单轮 3 次重试），`stop` 时自动清理保活守护进程。
+5. **llama.cpp 并行编译下载 + 显存安全阶梯 + Engram 零盘等待内存常驻**：
+   - 并行执行原生 `sm_XX` CUDA 编译与 `hf_xet` 高速下载（A100 省 8 分钟）。
+   - 内置显存安全阶梯（默认要求 `≥1400 MiB` 剩余显存防多图/长上下文 OOM），模型就绪后自动用 `POSIX_FADV_DONTNEED` 逐出骨干权重 CPU 页缓存并后台顺序预热 103 GiB Engram 到主机内存（消除 0% GPU 磁盘颠簸）。
 
 ## 文件清单
 
@@ -77,8 +82,16 @@ python tools/colab_llm/colab_llm.py start --preset g4-re --auto-stop-minutes 120
 #   - 自定义 vLLM / llama.cpp 模型或使用固定 Cloudflare Named Tunnel Token
 python tools/colab_llm/colab_llm.py start --gpu G4 --engine vllm --model Qwen/Qwen3-32B --ctx 65536 --cf-tunnel-token "<token>"
 
+#   - 🏆 三卡候选池无限抢卡 + 自动 5 分钟持久保活 + 自动热切 :8191 + 自动同步 OpenCode（一站式！）
+python tools/colab_llm/colab_llm.py start --preset g4-ds41-coder-unc --gpu-pool H100,G4,A100-80G --retry-503 -1 --keepalive --local-proxy-port 8191 --sync-opencode
+
+#   - 接管浏览器里已经抢到的 Colab 会话（把 [?] 注册到 colab-cli），再直接保活/部署
+python tools/colab_llm/colab_llm.py adopt
+python tools/colab_llm/colab_llm.py keepalive --daemon                     # 后台 5 分钟直连心跳保活（3 次重试）
+python tools/colab_llm/colab_llm.py keepalive --stop                       # 手动停止后台保活
+
 # 5. 查看状态 / 资源使用率面板 / 空闲自动停机 / 日志
-python tools/colab_llm/colab_llm.py monitor                  # 自动识别当前会话，打印 RAM/GPU/显存/磁盘/并发槽位进度条
+python tools/colab_llm/colab_llm.py monitor                  # 自动识别当前会话，打印 RAM/GPU/显存/磁盘/NVMe/Engram/保活/槽位
 python tools/colab_llm/colab_llm.py monitor --watch 5        # 每 5 秒原地刷新（类似 Colab 网页右侧资源面板）
 python tools/colab_llm/colab_llm.py idle-stop --idle-minutes 10   # 巡检 API 调用活跃度，连续 10 分钟无调用自动停机（活跃期自动保活）
 python tools/colab_llm/colab_llm.py status -s <session>

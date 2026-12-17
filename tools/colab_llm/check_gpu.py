@@ -25,6 +25,7 @@ from typing import Any
 GPU_TIER_SPECS: dict[str, dict[str, Any]] = {
     "L4": {"min_vram_gb": 20.0, "min_cc": 8.0, "tokens": ("L4",)},
     "A100": {"min_vram_gb": 38.0, "min_cc": 8.0, "tokens": ("A100",)},
+    "H100": {"min_vram_gb": 74.0, "min_cc": 9.0, "tokens": ("H100",)},
     "G4": {"min_vram_gb": 88.0, "min_cc": 8.0, "tokens": ("RTX PRO 6000", "BLACKWELL", "G4")},
 }
 
@@ -164,6 +165,7 @@ def evaluate_gpu(
     min_vram_gb: float = 0.0,
     min_cc: float = 8.0,
     min_disk_gb: float = 0.0,
+    min_ram_gb: float = 0.0,
     allow_t4: bool = False,
     strict_disk: bool = False,
 ) -> dict[str, Any]:
@@ -174,6 +176,7 @@ def evaluate_gpu(
     gpu = probe.get("gpu")
     sys_info = probe.get("system") or {}
     free_disk = float(sys_info.get("free_disk_gib") or 0.0)
+    ram_gib = sys_info.get("ram_gib")
 
     if not gpu:
         code = "no_gpu"
@@ -225,6 +228,11 @@ def evaluate_gpu(
             code = "insufficient_vram"
         reasons.append(f"可用显存 {vram_gib:.1f} GiB 低于最低要求 {min_vram_gb:.1f} GiB")
 
+    if min_ram_gb > 0 and ram_gib is not None and float(ram_gib) < min_ram_gb:
+        if code == "ok":
+            code = "insufficient_ram"
+        reasons.append(f"系统内存 {float(ram_gib):.1f} GiB 低于最低要求 {min_ram_gb:.1f} GiB（需 High-RAM 机型承载超大权重/Engram）")
+
     if min_disk_gb > 0 and free_disk < min_disk_gb:
         msg = f"可用磁盘仅 {free_disk:.1f} GiB，低于建议值 {min_disk_gb:.1f} GiB（拉取大模型可能空间不足）"
         if strict_disk:
@@ -272,8 +280,9 @@ def format_report(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify Colab GPU before installing/downloading LLMs")
-    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4")
+    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, H100, G4")
     ap.add_argument("--min-vram-gb", type=float, default=0.0, help="Minimum required VRAM in GiB")
+    ap.add_argument("--min-ram-gb", type=float, default=0.0, help="Minimum required system RAM in GiB")
     ap.add_argument("--min-cc", type=float, default=8.0, help="Minimum CUDA Compute Capability (default 8.0)")
     ap.add_argument("--min-disk-gb", type=float, default=0.0, help="Recommended minimum free disk in GiB")
     ap.add_argument("--strict-disk", action="store_true", help="Fail instead of warn when disk space is below --min-disk-gb")
@@ -287,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         probe,
         expect_gpu=args.expect_gpu or None,
         min_vram_gb=args.min_vram_gb,
+        min_ram_gb=args.min_ram_gb,
         min_cc=args.min_cc,
         min_disk_gb=args.min_disk_gb,
         allow_t4=args.allow_t4,

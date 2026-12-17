@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-ALLOWED_GPUS: tuple[str, ...] = ("L4", "A100", "G4")
+ALLOWED_GPUS: tuple[str, ...] = ("L4", "A100", "H100", "G4")
 ALLOWED_ENGINES: tuple[str, ...] = ("ollama", "vllm", "llamacpp")
 ALLOWED_SCENARIOS: tuple[str, ...] = ("re", "code", "writing")
 
@@ -26,14 +26,21 @@ GPU_TIERS: dict[str, dict[str, Any]] = {
         "label": "NVIDIA A100 (Ampere, 40/80 GB VRAM)",
         "min_vram_gb": 38.0,
         "min_cc": 8.0,
-        "cu_per_hour": "5.0-8.0",
+        "cu_per_hour": "9.6-13.1",
         "name_tokens": ("A100",),
+    },
+    "H100": {
+        "label": "NVIDIA H100 (Hopper, 80 GB HBM3 VRAM)",
+        "min_vram_gb": 74.0,
+        "min_cc": 9.0,
+        "cu_per_hour": "11.0-15.0",
+        "name_tokens": ("H100",),
     },
     "G4": {
         "label": "NVIDIA RTX PRO 6000 Blackwell (96 GB VRAM)",
         "min_vram_gb": 88.0,
         "min_cc": 8.0,
-        "cu_per_hour": "6.7-10.0",
+        "cu_per_hour": "12.35",
         "name_tokens": ("RTX PRO 6000", "BLACKWELL", "G4"),
     },
 }
@@ -169,7 +176,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "gpu": "A100",
         "engine": "llamacpp",
         "model": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF:IQ2_XXS",
-        "alias": "a100-80g-ds41-coder-unc",
+        "alias": "ds41-coder-unc",
         "num_ctx": 262144,
         "num_parallel": 2,
         "num_batch": 4096,
@@ -178,8 +185,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "temperature": 0.6,
         "top_p": 0.95,
         "min_vram_gb": 74.0,
+        "min_ram_gb": 130.0,
         "min_disk_gb": 175.0,
-        "description": "🏆 A100 80G 2026 逆向/Code 零损去审查旗舰：DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder（763B 定向剪枝 192 代码专家=67.2G 全进显存 + 103G Engram 内存查表 + 视觉 mmproj），单槽 256K / 384K 共享池",
+        "description": "🏆 A100 80G 2026 逆向/Code 零损去审查旗舰：DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder（67.2G 骨干进显存 + 103G Engram 内存常驻 + 视觉 mmproj），2 并发共享 256K 池（实测 ~75.2/80G, 52 tok/s）",
     },
     "a100-80g-gpt-oss-unc": {
         "scenarios": ("re",),
@@ -249,23 +257,43 @@ PRESETS: dict[str, dict[str, Any]] = {
         "min_disk_gb": 60.0,
         "description": "A100 80G 70B 非千问去审查工程主力：Meta Llama 3.3 70B Q5_K_S（45.3 GiB），128K + 并发自动 + num_batch=2048",
     },
+    # ------------------------------------------------------------------ H100 (80 GiB Hopper HBM3)
+    "h100-ds41-coder-unc": {
+        "scenarios": ("re", "code", "writing"),
+        "gpu": "H100",
+        "engine": "llamacpp",
+        "model": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF:IQ2_XXS",
+        "alias": "ds41-coder-unc",
+        "num_ctx": 262144,
+        "num_parallel": 2,
+        "num_batch": 4096,
+        "ubatch_size": 2048,
+        "kv_cache_type": "auto",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "min_vram_gb": 74.0,
+        "min_ram_gb": 130.0,
+        "min_disk_gb": 175.0,
+        "description": "🏆 H100 80G HBM3 旗舰：DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder（原生 sm_90 编译 + 103G Engram 内存常驻 + 视觉 mmproj），2 并发共享 256K 池（3.35 TB/s HBM3 极速吐字）",
+    },
     # ------------------------------------------------------------------ G4 (95.6 GiB Blackwell)
     "g4-ds41-coder-unc": {
         "scenarios": ("re", "code"),
         "gpu": "G4",
         "engine": "llamacpp",
         "model": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF:IQ2_XXS",
-        "alias": "g4-ds41-coder-unc",
-        "num_ctx": 262144,
-        "num_parallel": 4,
+        "alias": "ds41-coder-unc",
+        "num_ctx": 786432,
+        "num_parallel": 2,
         "num_batch": 4096,
         "ubatch_size": 2048,
-        "kv_cache_type": "auto",
+        "kv_cache_type": "q8_0",
         "temperature": 0.6,
         "top_p": 0.95,
         "min_vram_gb": 88.0,
+        "min_ram_gb": 130.0,
         "min_disk_gb": 175.0,
-        "description": "🏆 G4 96GB 2026 逆向/Code 零损去审查旗舰：DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder（67.2G 主干全进显存 + 103G Engram 内存查表 + 视觉 mmproj），单槽 256K / 768K 共享池",
+        "description": "🏆 G4 96GB 2026 逆向/Code 零损去审查旗舰：DeepSeek-V4.1-Flash-1017 GSQ-RCO Coder（67.2G 骨干进显存 + 103G Engram 内存常驻 + 视觉 mmproj），2 并发共享 768K 池 KV=q8_0（实测 ~88.8/95.6G, 70+ tok/s）",
     },
     "g4-qwen35-122b-unc": {
         "scenarios": ("re", "code", "writing"),

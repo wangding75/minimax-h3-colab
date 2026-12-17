@@ -535,6 +535,7 @@ class DeployState:
         self.work_dir = work_dir
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.echo_stdout = echo_stdout
+        self._lock = threading.Lock()
         self.state_path = self.work_dir / "state.json"
         self.deploy_log = self.work_dir / "deploy.log"
         self.engine_log = self.work_dir / "engine.log"
@@ -550,19 +551,21 @@ class DeployState:
         return {}
 
     def save(self, **updates: Any) -> dict[str, Any]:
-        self.data.update(updates)
-        self.data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        tmp = self.work_dir / "state.json.tmp"
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.state_path)
-        return self.data
+        with self._lock:
+            self.data.update(updates)
+            self.data["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+            tmp = self.work_dir / "state.json.tmp"
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.state_path)
+            return dict(self.data)
 
     def log(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-        if self.echo_stdout:
-            print(line, flush=True)
-        with self.deploy_log.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        with self._lock:
+            if self.echo_stdout:
+                print(line, flush=True)
+            with self.deploy_log.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
 
     def tail(self, path: Path, lines: int = 12) -> list[str]:
         if not path.is_file():
@@ -1030,6 +1033,8 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
         )
         proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
         proxy_env = dict(os.environ, LLM_API_KEY=args.api_key)
+        sse_ka = float(getattr(args, "sse_keepalive_sec", 15.0))
+        sse_early = float(getattr(args, "sse_early_header_sec", 20.0))
         proxy_cmd = [
             sys.executable,
             str(Path(__file__).resolve()),
@@ -1038,6 +1043,10 @@ def _deploy_ollama(args: argparse.Namespace, state: DeployState, drive_root: Pat
             str(expose_port),
             "--upstream-port",
             "11434",
+            "--sse-keepalive-sec",
+            str(sse_ka),
+            "--sse-early-header-sec",
+            str(sse_early),
         ]
         if comfy_handoff:
             proxy_cmd.extend(["--comfy-handoff-url", comfy_handoff])
@@ -1124,6 +1133,49 @@ def _deploy_vllm(args: argparse.Namespace, state: DeployState, drive_root: Path 
         timeout_sec=args.ready_timeout,
         label="vLLM",
     )
+    sse_ka = float(getattr(args, "sse_keepalive_sec", 15.0))
+    sse_early = float(getattr(args, "sse_early_header_sec", 20.0))
+    if sse_ka > 0:
+        expose_port = 8001
+        state.save(stage="starting_auth_proxy")
+        state.log(
+            f"启动 vLLM SSE 防 524 保活反代 127.0.0.1:{expose_port} -> 127.0.0.1:{port} "
+            f"(每 {sse_ka:g}s 自动发 SSE 心跳，避免 Cloudflare 100s HTTP 524)..."
+        )
+        proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
+        proxy_env = dict(os.environ, LLM_API_KEY=args.api_key or "")
+        proxy_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--auth-proxy",
+            "--listen-port",
+            str(expose_port),
+            "--upstream-port",
+            str(port),
+            "--sse-keepalive-sec",
+            str(sse_ka),
+            "--sse-early-header-sec",
+            str(sse_early),
+        ]
+        if args.api_key:
+            proxy_cmd.extend(["--upstream-api-key", args.api_key])
+        proxy_proc = subprocess.Popen(
+            proxy_cmd,
+            env=proxy_env,
+            stdin=subprocess.DEVNULL,
+            stdout=proxy_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        _wait_for_http_ready(
+            f"http://127.0.0.1:{expose_port}/v1/models",
+            proxy_proc,
+            state,
+            headers=hdrs,
+            timeout_sec=30,
+            label="vLLM SSE Keepalive Proxy",
+        )
+        return expose_port, args.model, eng_proc.pid, proxy_proc.pid
     return port, args.model, eng_proc.pid, None
 
 
@@ -1223,8 +1275,178 @@ def _fast_download_llamacpp_gguf(
         return None, None
 
 
-def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
-    state.save(stage="installing_llamacpp")
+def _query_gpu_vram_mib() -> tuple[float, float, float] | None:
+    """Return `(used_mib, total_mib, free_mib)` from nvidia-smi, or None if unavailable."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        ).stdout.strip()
+        if not out:
+            return None
+        parts = [float(x.strip()) for x in out.splitlines()[0].split(",")[:3]]
+        if len(parts) == 3:
+            return parts[0], parts[1], parts[2]
+    except Exception:
+        pass
+    return None
+
+
+def _build_llamacpp_vram_ladder(
+    num_par: int,
+    slot_ctx: int,
+    kv_type: str,
+    vram_gib: float,
+    *,
+    has_engram: bool = False,
+) -> list[tuple[int, int, int, str]]:
+    """Build an ordered VRAM-safety ladder `(num_parallel, total_ctx, per_slot_ctx, kv_type)`.
+
+    Tries the requested configuration first, then steps down gracefully if the model OOMs or
+    leaves less than `--min-free-vram-mib` headroom (e.g. multi-image vision mmproj buffers).
+    """
+    if num_par > 1:
+        if has_engram or (kv_type == "q8_0" and slot_ctx >= 524288):
+            # Shared unified pool sized to slot_ctx (proven optimal for 280B+Engram on G4 768K / A100 256K)
+            primary_total = slot_ctx
+        else:
+            pool_mult = num_par if (vram_gib >= 88.0 or kv_type != "f16") else min(num_par, 2)
+            primary_total = slot_ctx * pool_mult
+            if kv_type == "auto":
+                cap = 786432 if vram_gib >= 88.0 else 393216
+                primary_total = max(slot_ctx, min(primary_total, cap))
+    else:
+        primary_total = slot_ctx
+
+    candidates: list[tuple[int, int, int, str]] = [(num_par, primary_total, slot_ctx, kv_type)]
+
+    if has_engram:
+        if vram_gib >= 88.0:
+            fallbacks = [
+                (2, 786432, 786432, "q8_0"),
+                (2, 524288, 524288, "q8_0"),
+                (2, 393216, 393216, "q8_0"),
+                (2, 262144, 262144, "auto"),
+            ]
+        else:
+            fallbacks = [
+                (2, 524288, 524288, "q8_0"),
+                (2, 393216, 393216, "q8_0"),
+                (2, 393216, 262144, "auto"),
+                (2, 262144, 262144, "auto"),
+                (2, 131072, 131072, "q8_0"),
+            ]
+    else:
+        step_par = min(num_par, 2) if num_par > 1 else 1
+        fallbacks = [
+            (step_par, max(65536, primary_total // 2), min(slot_ctx, max(65536, primary_total // 2)), "q8_0"),
+            (step_par, min(slot_ctx, 131072), min(slot_ctx, 131072), "q8_0"),
+            (1, min(slot_ctx, 65536), min(slot_ctx, 65536), "q8_0"),
+        ]
+
+    seen: set[tuple[int, int, int, str]] = {candidates[0]}
+    for rung in fallbacks:
+        if rung not in seen:
+            # Avoid stepping UP above the requested per-slot context unless we started with a smaller request on Engram
+            if not has_engram and rung[1] > primary_total:
+                continue
+            candidates.append(rung)
+            seen.add(rung)
+    return candidates
+
+
+def _evict_backbone_and_prewarm_engram(model_dir: Path, state: DeployState) -> None:
+    """After GPU load of a DeepSeek Engram model:
+    1) Evict GPU-resident backbone & mmproj shards from Linux CPU page cache (`POSIX_FADV_DONTNEED`)
+       so they NEVER compete with or evict the 103 GiB Engram lookup table (fixes 0% GPU / disk thrash).
+    2) Spawn a detached sequential pre-warm (`POSIX_FADV_SEQUENTIAL`) locking 100% of the Engram file
+       into host RAM when sufficient MemAvailable headroom exists.
+    """
+    if not model_dir.is_dir():
+        return
+    engram_files = sorted(
+        p for p in model_dir.glob("*.gguf") if "engram" in p.name.lower() and not p.is_symlink() and p.is_file()
+    )
+    if not engram_files:
+        return
+    engram_file = engram_files[0]
+
+    try:
+        evicted_bytes = 0
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is not None and dontneed is not None:
+            for gf in sorted(model_dir.glob("*.gguf")):
+                if gf.is_symlink() or "engram" in gf.name.lower():
+                    continue
+                # Also skip any final shard symlink target matching the Engram file
+                try:
+                    if gf.resolve() == engram_file.resolve():
+                        continue
+                except OSError:
+                    pass
+                fd = os.open(str(gf), os.O_RDONLY)
+                try:
+                    fadvise(fd, 0, 0, dontneed)
+                    evicted_bytes += gf.stat().st_size
+                finally:
+                    os.close(fd)
+        if evicted_bytes > 0:
+            state.log(f"🧹 已从 CPU 页缓存逐出 {evicted_bytes / (1024 ** 3):.1f} GiB 显存骨干权重，确保 Engram 独占内存缓存。")
+
+        engram_gib = engram_file.stat().st_size / (1024 ** 3)
+        avail_gib = 0.0
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for ln in fh:
+                    if ln.startswith("MemAvailable:"):
+                        avail_gib = int(ln.split()[1]) / (1024.0 * 1024.0)
+                        break
+        except Exception:
+            pass
+
+        if avail_gib > 0 and avail_gib < engram_gib + 15.0:
+            state.log(
+                f"⏭️ 跳过 Engram 内存全量预热（可用内存 {avail_gib:.1f} GiB < {engram_gib + 15.0:.1f} GiB，运行时按需缓存）。"
+            )
+            return
+
+        warm_log = state.work_dir / "engram_warm.log"
+        warm_log.unlink(missing_ok=True)
+        warm_code = (
+            "import os, time\n"
+            f"p = {str(engram_file)!r}\n"
+            f"out_log = {str(warm_log)!r}\n"
+            "t0 = time.monotonic()\n"
+            "fd = os.open(p, os.O_RDONLY)\n"
+            "if hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_SEQUENTIAL'):\n"
+            "    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)\n"
+            "tot = 0\n"
+            "while True:\n"
+            "    b = os.read(fd, 32 * 1024 * 1024)\n"
+            "    if not b: break\n"
+            "    tot += len(b)\n"
+            "os.close(fd)\n"
+            "dt = time.monotonic() - t0\n"
+            "open(out_log, 'w', encoding='utf-8').write(f'WARMED {tot / 2**30:.2f} GiB in {dt:.1f}s ({tot / 2**20 / max(dt, 0.1):.0f} MiB/s)\\n')\n"
+        )
+        state.log(f"🔥 后台顺序预热 {engram_gib:.1f} GiB Engram 到主机内存（消除推理磁盘等待）...")
+        subprocess.Popen(
+            [sys.executable, "-c", warm_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except Exception as exc:
+        state.log(f"⚠️ Engram 内存预热启动警告（不影响服务运行）：{exc}")
+
+
+def _ensure_llamacpp_binary(state: DeployState, drive_root: Path | None) -> str:
     cmake_arch, arch_tag = _detect_cuda_arch_tag()
     bin_path = shutil.which("llama-server")
     local_bin = Path("/content/llama.cpp/build/bin/llama-server")
@@ -1245,10 +1467,9 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
 
     if not bin_path:
         state.log(
-            f"克隆并编译 CUDA 特化版 llama.cpp (arch={cmake_arch}, FA_ALL_QUANTS=ON, CUDA_F16=ON，首次约 3–6 分钟)..."
+            f"克隆并编译 CUDA 特化版 llama.cpp (arch={cmake_arch}, cores={os.cpu_count() or 4}, FA_ALL_QUANTS=ON, CUDA_F16=ON)..."
         )
         _ensure_apt_packages(["libcurl4-openssl-dev"], state)
-        _run_logged([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], state, timeout=180)
         if not Path("/content/llama.cpp").exists():
             _run_logged(
                 ["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp", "/content/llama.cpp"],
@@ -1267,6 +1488,9 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
                 f"-DCMAKE_CUDA_ARCHITECTURES={cmake_arch}",
                 "-DGGML_CUDA_FA_ALL_QUANTS=ON",
                 "-DGGML_CUDA_F16=ON",
+                "-DLLAMA_BUILD_TESTS=OFF",
+                "-DLLAMA_BUILD_EXAMPLES=OFF",
+                "-DLLAMA_BUILD_TOOLS=ON",
             ],
             state,
             timeout=300,
@@ -1281,14 +1505,18 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
                 f"-j{os.cpu_count() or 4}",
             ],
             state,
-            timeout=1200,
+            timeout=1800,
         )
         bin_path = str(local_bin)
+        state.log("✅ llama-server CUDA 原生编译完成！")
         if drive_bin is not None and local_bin.is_file():
             drive_bin.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(local_bin, drive_bin)
             state.log(f"已缓存 GPU 特化 llama-server 二进制到 Google Drive：{drive_bin}")
+    return bin_path
 
+
+def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: Path | None) -> tuple[int, str, int | None, int | None]:
     old_eng = state.data.get("engine_pid")
     if isinstance(old_eng, int):
         stop_pid(old_eng)
@@ -1304,9 +1532,46 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         llama_cache.mkdir(parents=True, exist_ok=True)
         env["LLAMA_CACHE"] = str(llama_cache)
 
+    hf_model = normalize_hf_repo_arg(args.model)
+    state.save(stage="build_and_download")
+    state.log("⚡ 并行执行 llama.cpp 编译/检查 与 hf_xet 模型高速下载...")
+
+    build_holder: list[str] = []
+    dl_holder: list[tuple[str | None, str | None]] = []
+    errors: list[Exception] = []
+
+    def _t_build() -> None:
+        try:
+            build_holder.append(_ensure_llamacpp_binary(state, drive_root))
+        except Exception as exc:
+            errors.append(exc)
+
+    def _t_dl() -> None:
+        try:
+            dl_holder.append(_fast_download_llamacpp_gguf(hf_model, state, env, drive_root))
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_t_build, daemon=True)
+    t2 = threading.Thread(target=_t_dl, daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    if errors:
+        raise errors[0]
+
+    bin_path = build_holder[0]
+    local_gguf, local_mmproj = dl_holder[0] if dl_holder else (None, None)
+
+    help_txt = ""
+    try:
+        help_txt = subprocess.run([bin_path, "--help"], capture_output=True, text=True, timeout=15).stdout
+    except Exception:
+        pass
+
     # Avoid port 8080 (occupied by Colab's own runtime proxy) and 8188 (ComfyUI)
     port = 11436
-    hf_model = normalize_hf_repo_arg(args.model)
     raw_par = int(getattr(args, "num_parallel", 0) or 0)
     num_par = raw_par if raw_par > 0 else 4
     kv_type = str(getattr(args, "kv_cache_type", "") or "q8_0").strip().lower() or "q8_0"
@@ -1315,92 +1580,162 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
     num_batch = max(512, int(getattr(args, "num_batch", 0) or 4096))
     ubatch = max(512, min(num_batch, int(getattr(args, "ubatch_size", 0) or 2048)))
     slot_ctx = int(args.ctx)
-    # In --kv-unified mode, `-c` is the SHARED global KV pool across all `-np` slots.
-    # Size the global pool so concurrent multi-request OpenCode sessions (e.g. 2x 66K)
-    # never collide with "Context size has been exceeded".
-    if num_par > 1:
-        pool_mult = num_par if (float(args.min_vram_gb or 0) >= 88.0 or kv_type != "f16") else min(num_par, 2)
-        total_ctx = slot_ctx * pool_mult
-        if kv_type == "auto":
-            cap = 786432 if float(args.min_vram_gb or 0) >= 88.0 else 393216
-            total_ctx = max(slot_ctx, min(total_ctx, cap))
-    else:
-        total_ctx = slot_ctx
-    local_gguf, local_mmproj = _fast_download_llamacpp_gguf(hf_model, state, env, drive_root)
+
+    model_dir = Path(local_gguf).parent if local_gguf else None
+    has_engram = bool(
+        model_dir and model_dir.is_dir() and any("engram" in p.name.lower() for p in model_dir.glob("*.gguf"))
+    )
+    vram_info = _query_gpu_vram_mib()
+    live_vram_gib = (vram_info[1] / 1024.0) if vram_info else float(args.min_vram_gb or 80.0)
+    min_free_vram_mib = max(0.0, float(getattr(args, "min_free_vram_mib", 1400.0)))
+
+    ladder = _build_llamacpp_vram_ladder(
+        num_par,
+        slot_ctx,
+        kv_type,
+        live_vram_gib,
+        has_engram=has_engram,
+    )
+
     model_flags = ["-m", local_gguf] if local_gguf else ["-hf", hf_model]
     if local_mmproj:
         model_flags.extend(["--mmproj", local_mmproj])
-    cmd = [
-        bin_path,
-        *model_flags,
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        "-ngl",
-        "999",
-        "-c",
-        str(total_ctx),
-        "-n",
-        "-1",
-        "-np",
-        str(num_par),
-        "--kv-unified",
-        "--kv-unified-per-slot",
-        str(slot_ctx),
-        "-b",
-        str(num_batch),
-        "-ub",
-        str(ubatch),
-        "-fa",
-        "on",
-        "--temp",
-        str(float(args.temperature)),
-        "--jinja",
-    ]
-    if kv_type != "auto":
-        cmd.extend(["--cache-type-k", kv_type, "--cache-type-v", kv_type])
-    if getattr(args, "top_p", None) is not None:
-        cmd.extend(["--top-p", str(float(args.top_p))])
-    if getattr(args, "top_k", None) is not None:
-        cmd.extend(["--top-k", str(int(args.top_k))])
-    if getattr(args, "min_p", None) is not None:
-        cmd.extend(["--min-p", str(float(args.min_p))])
-    if args.repeat_penalty is not None:
-        cmd.extend(["--repeat-penalty", str(float(args.repeat_penalty))])
-    if args.api_key:
-        cmd.extend(["--api-key", args.api_key])
-    if args.alias:
-        cmd.extend(["--alias", args.alias])
+
+    hdrs = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
+    eng_proc: subprocess.Popen[Any] | None = None
+    chosen_meta: tuple[int, int, int, str, int, int] | None = None
+    last_err: Exception | None = None
 
     state.save(stage="starting_llamacpp")
-    state.log(
-        f"启动 llama-server：-hf {hf_model} (pool_ctx={total_ctx}, per_slot={slot_ctx}, parallel={num_par} unified-KV, "
-        f"b={num_batch}, ub={ubatch}, flash-attn=on, KV={kv_type})..."
+    for idx, (r_par, r_total_ctx, r_slot_ctx, r_kv) in enumerate(ladder, 1):
+        if eng_proc is not None and eng_proc.poll() is None:
+            stop_pid(eng_proc.pid)
+            time.sleep(1.5)
+
+        cmd = [
+            bin_path,
+            *model_flags,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-ngl",
+            "999",
+            "-c",
+            str(r_total_ctx),
+            "-n",
+            "-1",
+            "-np",
+            str(r_par),
+            "-b",
+            str(num_batch),
+            "-ub",
+            str(ubatch),
+            "-fa",
+            "on",
+            "--temp",
+            str(float(args.temperature)),
+            "--jinja",
+        ]
+        if r_kv != "auto":
+            cmd.extend(["--cache-type-k", r_kv, "--cache-type-v", r_kv])
+        if not help_txt or "--kv-unified" in help_txt:
+            cmd.append("--kv-unified")
+        if not help_txt or "--kv-unified-per-slot" in help_txt:
+            cmd.extend(["--kv-unified-per-slot", str(r_slot_ctx)])
+        if "--reasoning" in help_txt:
+            cmd.extend(["--reasoning", "on"])
+        if "--reasoning-effort" in help_txt:
+            cmd.extend(["--reasoning-effort", "75"])
+        if "--metrics" in help_txt:
+            cmd.append("--metrics")
+        if getattr(args, "top_p", None) is not None:
+            cmd.extend(["--top-p", str(float(args.top_p))])
+        if getattr(args, "top_k", None) is not None:
+            cmd.extend(["--top-k", str(int(args.top_k))])
+        if getattr(args, "min_p", None) is not None:
+            cmd.extend(["--min-p", str(float(args.min_p))])
+        if args.repeat_penalty is not None:
+            cmd.extend(["--repeat-penalty", str(float(args.repeat_penalty))])
+        if args.api_key:
+            cmd.extend(["--api-key", args.api_key])
+        if args.alias:
+            cmd.extend(["--alias", args.alias])
+
+        state.log(
+            f"启动 llama-server [{idx}/{len(ladder)}]：pool_ctx={r_total_ctx}, per_slot={r_slot_ctx}, "
+            f"parallel={r_par}, KV={r_kv}, b={num_batch}, ub={ubatch} ..."
+        )
+        eng_fh = state.engine_log.open("w" if idx > 1 else "a", encoding="utf-8")
+        proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=eng_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        eng_fh.close()
+        state.save(engine_pid=proc.pid)
+
+        try:
+            _wait_for_http_ready(
+                f"http://127.0.0.1:{port}/health",
+                proc,
+                state,
+                headers=hdrs,
+                timeout_sec=max(int(args.ready_timeout), 2400) if idx == 1 else 420,
+                label="llama-server",
+            )
+        except Exception as exc:
+            last_err = exc
+            stop_pid(proc.pid)
+            state.log(f"⚠️ 显存阶梯第 {idx} 档启动失败（pool={r_total_ctx}, kv={r_kv}），自动降档重试...")
+            time.sleep(2.0)
+            continue
+
+        cur_vram = _query_gpu_vram_mib()
+        if cur_vram is not None:
+            u_mib, t_mib, f_mib = cur_vram
+            state.log(f"✅ llama-server 就绪！显存占用 {u_mib:.0f}/{t_mib:.0f} MiB（剩余 {f_mib:.0f} MiB）")
+            if f_mib >= min_free_vram_mib or idx == len(ladder):
+                eng_proc = proc
+                chosen_meta = (r_par, r_total_ctx, r_slot_ctx, r_kv, int(u_mib), int(t_mib))
+                break
+            state.log(
+                f"⚠️ 剩余显存 {f_mib:.0f} MiB < 安全余量 {min_free_vram_mib:.0f} MiB，自动降一档防止多图/长上下文 OOM..."
+            )
+            stop_pid(proc.pid)
+            time.sleep(2.0)
+        else:
+            eng_proc = proc
+            chosen_meta = (r_par, r_total_ctx, r_slot_ctx, r_kv, 0, 0)
+            break
+
+    if eng_proc is None or chosen_meta is None:
+        raise RuntimeError(f"llama-server 所有显存阶梯均启动失败：{last_err}")
+
+    c_par, c_tot, c_slot, c_kv, v_used, v_tot = chosen_meta
+    state.save(
+        num_parallel=c_par,
+        total_ctx=c_tot,
+        num_ctx=c_slot,
+        kv_cache_type=c_kv,
+        vram_used_mib=v_used,
+        vram_total_mib=v_tot,
+        model_dir=str(model_dir) if model_dir else "",
     )
-    eng_fh = state.engine_log.open("a", encoding="utf-8")
-    eng_proc = subprocess.Popen(
-        cmd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=eng_fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
-    hdrs = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
-    _wait_for_http_ready(
-        f"http://127.0.0.1:{port}/health",
-        eng_proc,
-        state,
-        headers=hdrs,
-        timeout_sec=max(int(args.ready_timeout), 2400),
-        label="llama-server",
-    )
+
+    if model_dir and has_engram:
+        _evict_backbone_and_prewarm_engram(model_dir, state)
+
+    sse_ka = float(getattr(args, "sse_keepalive_sec", 15.0))
+    sse_early = float(getattr(args, "sse_early_header_sec", 20.0))
     expose_port = 11437
     state.save(stage="starting_auth_proxy")
     state.log(
         f"启动 SSE 防 524 保活反代 127.0.0.1:{expose_port} -> 127.0.0.1:{port} "
-        "(长上下文预填充每 15s 自动发 SSE 心跳，避免 Cloudflare 100s HTTP 524)..."
+        f"(长上下文预填充 {sse_early:g}s 提前回响应头 + 每 {sse_ka:g}s 自动发 SSE 心跳)..."
     )
     proxy_log = (state.work_dir / "auth_proxy.log").open("a", encoding="utf-8")
     proxy_env = dict(os.environ, LLM_API_KEY=args.api_key or "")
@@ -1412,6 +1747,10 @@ def _deploy_llamacpp(args: argparse.Namespace, state: DeployState, drive_root: P
         str(expose_port),
         "--upstream-port",
         str(port),
+        "--sse-keepalive-sec",
+        str(sse_ka),
+        "--sse-early-header-sec",
+        str(sse_early),
     ]
     if args.api_key:
         proxy_cmd.extend(["--upstream-api-key", args.api_key])
@@ -1471,6 +1810,8 @@ def _apply_preset_defaults(args: argparse.Namespace) -> None:
         args.repeat_penalty = float(p["repeat_penalty"])
     if args.min_vram_gb <= 0:
         args.min_vram_gb = float(p.get("min_vram_gb", 0.0))
+    if getattr(args, "min_ram_gb", 0.0) <= 0:
+        args.min_ram_gb = float(p.get("min_ram_gb", 0.0))
     if args.min_disk_gb <= 0:
         args.min_disk_gb = float(p.get("min_disk_gb", 0.0))
     if not args.tool_call_parser and p.get("tool_call_parser"):
@@ -1485,6 +1826,7 @@ def _run_gpu_guard(args: argparse.Namespace, state: DeployState) -> dict[str, An
         probe,
         expect_gpu=args.expect_gpu or None,
         min_vram_gb=args.min_vram_gb,
+        min_ram_gb=float(getattr(args, "min_ram_gb", 0.0) or 0.0),
         min_cc=args.min_cc,
         min_disk_gb=args.min_disk_gb,
         allow_t4=args.allow_t4,
@@ -1547,6 +1889,7 @@ def _run_deploy_worker(args: argparse.Namespace, state: DeployState) -> int:
             tunnel_pid=tunnel_pid,
             public_url=public_url,
             openai_base_url=openai_base,
+            sse_keepalive_enabled=bool(proxy_pid and float(getattr(args, "sse_keepalive_sec", 15.0)) > 0),
             error="",
         )
         state.log(f"✅ 部署完成！OpenAI Base URL: {openai_base} | Model: {served_model}")
@@ -1618,8 +1961,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cf-tunnel-token", default=os.environ.get("CF_TUNNEL_TOKEN", ""), help="Optional Cloudflare Named Tunnel token")
     ap.add_argument("--drive-cache", action="store_true", help="Mount Google Drive to cache weights/binaries")
 
-    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, G4")
+    ap.add_argument("--expect-gpu", default="", help="Expected Colab GPU tier: L4, A100, H100, G4")
     ap.add_argument("--min-vram-gb", type=float, default=0.0)
+    ap.add_argument("--min-ram-gb", type=float, default=0.0)
+    ap.add_argument("--min-free-vram-mib", type=float, default=1400.0, help="Safety VRAM headroom MiB for llama-server ladder (default 1400)")
     ap.add_argument("--min-cc", type=float, default=8.0)
     ap.add_argument("--min-disk-gb", type=float, default=0.0)
     ap.add_argument("--strict-disk", action="store_true")

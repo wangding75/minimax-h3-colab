@@ -43,10 +43,11 @@ class GpuGuardTests(unittest.TestCase):
         self.assertFalse(res_default["ok"])
         self.assertEqual(res_default["code"], "t4_downgrade")
 
-    def test_accepts_l4_a100_g4_blackwell_and_rejects_h100_target(self) -> None:
+    def test_accepts_l4_a100_h100_g4_and_enforces_ram_guard(self) -> None:
         cases = [
             ("NVIDIA L4, 23034, 8.9, 580.12.01", "L4"),
             ("NVIDIA A100-SXM4-40GB, 40960, 8.0, 580.12.01", "A100"),
+            ("NVIDIA H100 80GB HBM3, 81559, 9.0, 580.12.01", "H100"),
             ("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12.0, 580.12.01", "G4"),
         ]
         for line, expected in cases:
@@ -55,16 +56,26 @@ class GpuGuardTests(unittest.TestCase):
                 self.assertTrue(res["ok"], res)
                 self.assertEqual(res["gpu"]["tier"], expected)
 
-        # Unexpected H100 must be recognized and rejected when expecting G4 or passed as target
+        # Tier mismatch: H100 rejected when expecting G4
         h100_probe = self._make_probe("NVIDIA H100 80GB HBM3, 81559, 9.0, 580.12.01")
         res_mismatch = check_gpu.evaluate_gpu(h100_probe, expect_gpu="G4")
         self.assertFalse(res_mismatch["ok"])
         self.assertEqual(res_mismatch["code"], "gpu_tier_mismatch")
         self.assertEqual(res_mismatch["gpu"]["tier"], "H100")
 
-        res_invalid = check_gpu.evaluate_gpu(h100_probe, expect_gpu="H100")
+        # Unknown GPU target rejected
+        res_invalid = check_gpu.evaluate_gpu(h100_probe, expect_gpu="V100")
         self.assertFalse(res_invalid["ok"])
         self.assertEqual(res_invalid["code"], "invalid_expected_gpu")
+
+        # RAM guard rejects Standard 53 GiB RAM when Engram requires >= 130 GiB
+        res_low_ram = check_gpu.evaluate_gpu(h100_probe, expect_gpu="H100", min_ram_gb=130.0)
+        self.assertFalse(res_low_ram["ok"])
+        self.assertEqual(res_low_ram["code"], "insufficient_ram")
+
+        h100_high_ram = dict(h100_probe, system={"disk_path": "/content", "free_disk_gib": 220.0, "ram_gib": 167.1})
+        res_ok_ram = check_gpu.evaluate_gpu(h100_high_ram, expect_gpu="H100", min_ram_gb=130.0)
+        self.assertTrue(res_ok_ram["ok"], res_ok_ram)
 
     def test_rejects_tier_mismatch_both_directions(self) -> None:
         # Asked for G4, got L4 -> OOM risk
@@ -107,8 +118,8 @@ class GpuGuardTests(unittest.TestCase):
 
 class PresetAndSpecTests(unittest.TestCase):
     def test_all_presets_are_valid_minimal_and_deduplicated(self) -> None:
-        self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "G4"))
-        self.assertEqual(len(presets.PRESETS), 18)
+        self.assertEqual(presets.ALLOWED_GPUS, ("L4", "A100", "H100", "G4"))
+        self.assertEqual(len(presets.PRESETS), 19)
 
         seen_gpu_model: set[tuple[str, str]] = set()
         for name, cfg in presets.PRESETS.items():
@@ -167,7 +178,13 @@ class PresetAndSpecTests(unittest.TestCase):
         self.assertEqual(presets.get_preset("g4-qwen35-122b-unc")["top_k"], 20)
         self.assertEqual(presets.get_preset("a100-80g-ds41-coder-unc")["engine"], "llamacpp")
         self.assertEqual(presets.get_preset("a100-80g-ds41-coder-unc")["kv_cache_type"], "auto")
-        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["num_parallel"], 4)
+        self.assertEqual(presets.get_preset("a100-80g-ds41-coder-unc")["min_ram_gb"], 130.0)
+        self.assertEqual(presets.get_preset("h100-ds41-coder-unc")["gpu"], "H100")
+        self.assertEqual(presets.get_preset("h100-ds41-coder-unc")["min_ram_gb"], 130.0)
+        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["num_parallel"], 2)
+        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["num_ctx"], 786432)
+        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["kv_cache_type"], "q8_0")
+        self.assertEqual(presets.get_preset("g4-ds41-coder-unc")["min_ram_gb"], 130.0)
 
     def test_resolve_deploy_spec_rejects_unknown_gpu_and_applies_overrides(self) -> None:
         parser = colab_llm.build_parser()
@@ -182,7 +199,7 @@ class PresetAndSpecTests(unittest.TestCase):
         override_par = parser.parse_args(["start", "--preset", "l4-re-code", "--num-parallel", "2"])
         self.assertEqual(colab_llm.resolve_deploy_spec(override_par)["num_parallel"], 2)
 
-        for disallowed_gpu in ("T4", "H100"):
+        for disallowed_gpu in ("T4", "V100"):
             bad_gpu_args = parser.parse_args(["start", "--preset", "l4-re-code", "--gpu", disallowed_gpu])
             with self.assertRaises(ValueError):
                 colab_llm.resolve_deploy_spec(bad_gpu_args)
@@ -640,6 +657,105 @@ class CliSafetyFlowTests(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertIn(("stop", "-s", "llm-test-idle"), stop_calls)
+
+    def test_gpu_pool_vram_ladder_direct_net_keepalive_doh_and_opencode_sync(self) -> None:
+        import os
+        import tempfile
+
+        # 1. GPU pool parsing (H100 & G4 omit --high-mem; A100-80G enables --high-mem + 74 GiB)
+        pool = colab_llm._parse_gpu_pool("H100,G4,A100-80G", default_gpu="G4")
+        self.assertEqual([t["label"] for t in pool], ["H100", "G4", "A100-80G"])
+        self.assertFalse(pool[0]["high_mem"])
+        self.assertFalse(pool[1]["high_mem"])
+        self.assertTrue(pool[2]["high_mem"])
+        self.assertEqual(pool[2]["gpu"], "A100")
+        self.assertEqual(pool[2]["min_vram_gb"], 74.0)
+        with self.assertRaises(ValueError):
+            colab_llm._parse_gpu_pool("V100", default_gpu="G4")
+
+        # 2. Direct-network-first env strips local proxies unless COLAB_LLM_USE_PROXY=1
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:33210", "http_proxy": "http://127.0.0.1:33210"}, clear=False):
+            direct_env = colab_llm._colab_env(direct=True)
+            self.assertNotIn("HTTPS_PROXY", direct_env)
+            self.assertNotIn("http_proxy", direct_env)
+            proxy_env = colab_llm._colab_env(direct=False)
+            self.assertEqual(proxy_env["HTTPS_PROXY"], "http://127.0.0.1:33210")
+
+        # 3. VRAM safety ladder for G4 96GB & A100 80GB Engram deployments
+        g4_ladder = remote_deploy._build_llamacpp_vram_ladder(2, 786432, "q8_0", 95.6, has_engram=True)
+        self.assertEqual(g4_ladder[0], (2, 786432, 786432, "q8_0"))
+        self.assertIn((2, 524288, 524288, "q8_0"), g4_ladder)
+        self.assertIn((2, 262144, 262144, "auto"), g4_ladder)
+
+        a100_ladder = remote_deploy._build_llamacpp_vram_ladder(2, 524288, "q8_0", 80.0, has_engram=True)
+        self.assertEqual(a100_ladder[0], (2, 524288, 524288, "q8_0"))
+        self.assertIn((2, 262144, 262144, "auto"), a100_ladder)
+        self.assertIn((2, 131072, 131072, "q8_0"), a100_ladder)
+
+        # 4. OpenCode config auto-sync preserves unrelated providers and updates context + label
+        with tempfile.TemporaryDirectory() as td:
+            oc_path = Path(td) / "opencode.json"
+            oc_path.write_text(
+                json.dumps(
+                    {
+                        "provider": {
+                            "other": {"options": {"apiKey": "keep-me"}},
+                            "colab-llm": {
+                                "models": {
+                                    "ds41-coder-unc": {
+                                        "name": "DeepSeek-V4.1 (G4 96G, 768K, Vision)",
+                                        "limit": {"context": 786432, "output": 65536},
+                                    }
+                                }
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok = colab_llm._sync_opencode_model("ds41-coder-unc", 262144, config_path=oc_path, gpu_label="A100 80G")
+            self.assertTrue(ok)
+            updated = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["provider"]["other"]["options"]["apiKey"], "keep-me")
+            m = updated["provider"]["colab-llm"]["models"]["ds41-coder-unc"]
+            self.assertEqual(m["limit"]["context"], 262144)
+            self.assertIn("256K", m["name"])
+            self.assertIn("A100 80G", m["name"])
+
+        # 5. CLI parser exposes keepalive, adopt, and start reliability flags
+        parser = colab_llm.build_parser()
+        ka_args = parser.parse_args(["keepalive", "-s", "llm-a100-1", "--interval", "300", "--retries", "3", "--daemon"])
+        self.assertEqual(ka_args.session, "llm-a100-1")
+        self.assertEqual(ka_args.interval, 300.0)
+        self.assertEqual(ka_args.retries, 3)
+        self.assertTrue(ka_args.daemon)
+
+        ad_args = parser.parse_args(["adopt", "-s", "llm-web-1", "--endpoint", "gpu-a100-hm-abc"])
+        self.assertEqual(ad_args.session, "llm-web-1")
+        self.assertEqual(ad_args.endpoint, "gpu-a100-hm-abc")
+
+        st_args = parser.parse_args(
+            [
+                "start",
+                "--preset",
+                "g4-ds41-coder-unc",
+                "--gpu-pool",
+                "H100,G4,A100-80G",
+                "--retry-503",
+                "-1",
+                "--keepalive",
+                "--local-proxy-port",
+                "8191",
+                "--sync-opencode",
+            ]
+        )
+        self.assertEqual(st_args.gpu_pool, "H100,G4,A100-80G")
+        self.assertEqual(st_args.retry_503, -1)
+        self.assertTrue(st_args.keepalive)
+        self.assertTrue(st_args.sync_opencode)
+
+        # 6. Cloudflare DoH helper returns True immediately for non-trycloudflare URLs
+        self.assertTrue(colab_llm._wait_for_cloudflare_doh("https://llm.example.com", timeout_sec=1.0))
 
 
 if __name__ == "__main__":
