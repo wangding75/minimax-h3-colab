@@ -519,13 +519,35 @@ class AiohttpIntegrationTests(unittest.TestCase):
                             },
                         ) as r:
                             self.assertEqual(r.status, 200)
+                        # Colab proxy rewriting Host to localhost while setting X-Forwarded-Host -> 200
+                        async with client.get(
+                            f"{comfy_base}/",
+                            headers={
+                                "X-Forwarded-For": "10.0.0.1",
+                                "Host": "localhost:8188",
+                                "X-Forwarded-Host": "8188-m-s-abc.colab.googleusercontent.com",
+                            },
+                        ) as r:
+                            self.assertEqual(r.status, 200)
+                        # Cloudflare traffic spoofing X-Forwarded-Host MUST still be rejected (401)
+                        async with client.get(
+                            f"{comfy_base}/",
+                            headers={
+                                **cf_hdr,
+                                "X-Forwarded-Host": "8188-m-s-abc.colab.googleusercontent.com",
+                            },
+                        ) as r:
+                            self.assertEqual(r.status, 401)
 
-                        # Public view toggle allows ONLY type=output with plain filename
+                        # Public view toggle allows ONLY type=output with plain filename on /view and /api/view
                         os.environ["H3_ALLOW_PUBLIC_VIEW_OUTPUT"] = "1"
                         async with client.get(
                             f"{comfy_base}/view?filename=out.mp4&type=output", headers=cf_hdr
                         ) as r:
                             self.assertEqual(r.status, 200)
+                        self.assertTrue(
+                            api.is_allowed_public_view("GET", "/api/view", {"filename": "out.mp4", "type": "output"})
+                        )
                         async with client.get(
                             f"{comfy_base}/view?filename=secret.png&type=input", headers=cf_hdr
                         ) as r:
@@ -767,6 +789,7 @@ class AiohttpIntegrationTests(unittest.TestCase):
                 return web.json_response({"prompt_id": "ok-queued"})
 
             app.router.add_post("/prompt", _prompt)
+            app.router.add_post("/api/prompt", _prompt)
             runner = web.AppRunner(app)
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
@@ -781,7 +804,14 @@ class AiohttpIntegrationTests(unittest.TestCase):
                         self.assertEqual(r.status, 200)
                         body = await r.json()
                         self.assertEqual(body["prompt_id"], "ok-queued")
-                self.assertEqual(len(unloaded_urls), 1)
+                    # ComfyUI WebUI submits to POST /api/prompt; GPU guard must also intercept it
+                    async with client.post(
+                        f"http://127.0.0.1:{port}/api/prompt", json={"prompt": {}}
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        body = await r.json()
+                        self.assertEqual(body["prompt_id"], "ok-queued")
+                self.assertEqual(len(unloaded_urls), 2)
                 self.assertEqual(api._GPU_GUARD_STATUS["last_gpu_util"], 10)
             finally:
                 for k, v in old_env.items():

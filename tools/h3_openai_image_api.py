@@ -438,6 +438,13 @@ def check_request_auth(headers: Any, expected_key: str) -> bool:
     return False
 
 
+def _is_colab_proxy_host(raw_host: str | None) -> bool:
+    host_only = str(raw_host or "").split(",", 1)[0].split(":", 1)[0].strip().lower()
+    return host_only.endswith(".colab.googleusercontent.com") or host_only.endswith(
+        ".googleusercontent.com"
+    )
+
+
 def is_local_or_colab_proxy_request(remote: str | None, headers: Any) -> bool:
     """Return True only for pure loopback calls or Google-authenticated Colab proxy traffic.
 
@@ -457,9 +464,8 @@ def is_local_or_colab_proxy_request(remote: str | None, headers: Any) -> bool:
     )
     if not has_fwd:
         return True
-    host_only = str(headers.get("Host") or "").split(":", 1)[0].strip().lower()
-    if host_only.endswith(".colab.googleusercontent.com") or host_only.endswith(
-        ".googleusercontent.com"
+    if _is_colab_proxy_host(headers.get("Host")) or _is_colab_proxy_host(
+        headers.get("X-Forwarded-Host")
     ):
         return True
     return False
@@ -468,7 +474,7 @@ def is_local_or_colab_proxy_request(remote: str | None, headers: Any) -> bool:
 def is_allowed_public_view(method: str, path: str, query: Any) -> bool:
     if not allow_public_view_output():
         return False
-    if method.upper() != "GET" or path != "/view":
+    if method.upper() != "GET" or path.rstrip("/") not in ("/view", "/api/view"):
         return False
     view_type = str(query.get("type") or "output").strip().lower()
     filename = str(query.get("filename") or "").strip()
@@ -624,7 +630,7 @@ def create_gpu_guard_middleware(
         cfg = get_gpu_guard_config()
         if not cfg["enabled"]:
             return await handler(req)
-        if req.method.upper() != "POST" or req.path.rstrip("/") != "/prompt":
+        if req.method.upper() != "POST" or req.path.rstrip("/") not in ("/prompt", "/api/prompt"):
             return await handler(req)
 
         _GPU_GUARD_STATUS["waiting"] += 1
@@ -883,7 +889,7 @@ def register_routes(
                 openai_error_payload(
                     "P-H3-Image weights are missing: "
                     + ", ".join(weight_status["missing"])
-                    + ". Please run Cell ④ with INSTALL_IMAGE=True.",
+                    + ". Please enable INSTALL_IMAGE=True and run the model download cell.",
                     error_type="server_error",
                     code="models_not_installed",
                 ),
