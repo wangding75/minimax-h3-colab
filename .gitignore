@@ -1,11 +1,16 @@
 __pycache__/
 *.pyc
+*.pyo
 .pytest_cache/
 .env
 .env.*
+*.log
+*.tmp
+*.part
+.DS_Store
+Thumbs.db
 skills/h3-colab-digital-human/references/*.txt
 *.mp4
 tools/.local_proxy.json
 tools/.local_proxy_*.json
 tools/*.log
-*.log
